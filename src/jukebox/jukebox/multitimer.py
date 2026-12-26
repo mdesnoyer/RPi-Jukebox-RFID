@@ -168,17 +168,21 @@ class GenericTimerClass:
         )
 
     def _invoke(self, worker, generation: int, iteration: int) -> bool:
-        # Holding the re-entrant lock makes callback admission atomic with
-        # replacement. A callback may still cancel or restart its own timer.
+        # Check admission under the lock, then release it before invoking the
+        # callback so callbacks calling plugins cannot deadlock against an RPC
+        # holding plugs._lock_module that concurrently calls start() or cancel().
         with self._lock:
             if not self._active_worker_locked(worker, generation):
                 return False
-            self._function(
-                iteration,
-                *self.args,
-                **self.kwargs,
-            )
-            return True
+            function = self._function
+            args = tuple(self.args)
+            kwargs = dict(self.kwargs)
+        function(
+            iteration,
+            *args,
+            **kwargs,
+        )
+        return True
 
     def _iteration_completed(self, worker, generation: int) -> bool:
         with self._lock:

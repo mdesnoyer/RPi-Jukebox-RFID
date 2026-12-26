@@ -482,3 +482,52 @@ def test_filesystem_fingerprint_detects_metadata_and_missing_roots(tmp_path):
     assert first != second
     assert any(entry[1] == 'missing' for entry in first)
     assert all(len(entry) == 4 for entry in first)
+
+
+@pytest.mark.parametrize('cmdline,expected', [
+    ('sshd: pi@pts/0\0', True),
+    ('sshd: pi [priv]\0', True),
+    ('sshd-session: pi@pts/0\0', True),
+    ('sshd-session: pi [priv]\0', True),
+    ('sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups\0', False),
+    ('sshd-session: /usr/lib/openssh/sshd-session\0', False),
+    ('/usr/sbin/sshd -D\0', False),
+])
+def test_ssh_activity_matches_openssh_session_processes(
+        tmp_path,
+        monkeypatch,
+        cmdline,
+        expected):
+    proc_dir = tmp_path / 'proc'
+    pid_dir = proc_dir / '1234'
+    pid_dir.mkdir(parents=True)
+    (pid_dir / 'cmdline').write_text(cmdline, encoding='utf-8')
+    real_scandir = os.scandir
+    monkeypatch.setattr(idle_shutdown.os, 'scandir', lambda path: real_scandir(proc_dir))
+
+    assert idle_shutdown.ssh_activity() is expected
+
+
+def test_filesystem_fingerprint_ignores_spotify_token_refresh(tmp_path):
+    settings = tmp_path / 'settings'
+    settings.mkdir()
+    config = settings / 'jukebox.yaml'
+    config.write_text('system: {}\n', encoding='utf-8')
+    token_file = settings / 'spotify_tokens.json'
+    token_file.write_text('{"access_token": "old"}', encoding='utf-8')
+
+    before = filesystem_fingerprint([settings])
+
+    # Simulate SpotifyJsonStore.save(): create dotfile and atomically replace,
+    # which also updates the parent directory's mtime.
+    temp_file = settings / '.spotify_tokens.json.tmp123'
+    temp_file.write_text('{"access_token": "new-longer-token"}', encoding='utf-8')
+    os.replace(temp_file, token_file)
+    os.utime(settings, ns=(settings.stat().st_atime_ns, settings.stat().st_mtime_ns + 5_000_000))
+
+    after = filesystem_fingerprint([settings])
+    assert after == before
+
+    # Unrelated changes in the same directory still invalidate the fingerprint.
+    (settings / 'spotify_library.json').write_text('{"mode": "curated"}', encoding='utf-8')
+    assert filesystem_fingerprint([settings]) != before

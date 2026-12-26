@@ -14,8 +14,9 @@ from jukebox.multitimer import GenericEndlessTimerClass
 logger = logging.getLogger('jb.timers.idle_shutdown_timer')
 cfg = jukebox.cfghandler.get_handler('jukebox')
 
-SSH_CHILD_RE = re.compile(r'sshd: [^/].*')
+SSH_CHILD_RE = re.compile(r'sshd(?:-session)?: [^/].*')
 PATHS = ['shared/settings', 'shared/audiofolders']
+IGNORED_FILENAMES = frozenset({'spotify_tokens.json'})
 
 IDLE_SHUTDOWN_TIMER_MIN_TIMEOUT_SECONDS = 60
 IDLE_CHECK_INTERVAL = 10
@@ -68,9 +69,38 @@ def _entry_type(stat_result):
     return 'other'
 
 
-def filesystem_fingerprint(paths):
+def _is_ignored_file(path, name, ignored_names, ignored_paths):
+    if name in ignored_names or any(
+            name.startswith(f'.{ignored}.') for ignored in ignored_names):
+        return True
+    if not ignored_paths:
+        return False
+    resolved = os.path.abspath(path)
+    if resolved in ignored_paths:
+        return True
+    parent = os.path.dirname(resolved)
+    return any(
+        os.path.dirname(ignored) == parent
+        and name.startswith(f'.{os.path.basename(ignored)}.')
+        for ignored in ignored_paths
+    )
+
+
+def _stat_fingerprint_entry(key, stat_result):
+    entry_type = _entry_type(stat_result)
+    if entry_type == 'directory':
+        # Directory contents are fingerprinted individually; ignoring directory
+        # size/mtime avoids false resets when ignored files are replaced atomically.
+        return (key, entry_type, 0, 0)
+    return (key, entry_type, stat_result.st_size, stat_result.st_mtime_ns)
+
+
+def filesystem_fingerprint(paths, *, ignored_names=IGNORED_FILENAMES, ignored_paths=()):
     """Return a stable fingerprint for configured roots and their entries."""
     fingerprint = []
+
+    def raise_walk_error(error):
+        raise FilesystemSnapshotError(str(error)) from error
 
     for root_index, root in enumerate(paths):
         root_key = str(root_index)
@@ -82,33 +112,29 @@ def filesystem_fingerprint(paths):
         except OSError as error:
             raise FilesystemSnapshotError(str(error)) from error
 
-        fingerprint.append((
-            root_key,
-            _entry_type(root_stat),
-            root_stat.st_size,
-            root_stat.st_mtime_ns,
-        ))
-
-        def raise_walk_error(error):
-            raise FilesystemSnapshotError(str(error)) from error
+        fingerprint.append(_stat_fingerprint_entry(root_key, root_stat))
 
         try:
             for current_root, directories, files in os.walk(
                     root,
                     followlinks=False,
                     onerror=raise_walk_error):
-                for name in directories + files:
+                for name in directories:
                     path = os.path.join(current_root, name)
                     relative_path = os.path.relpath(path, root)
-                    entry_stat = os.lstat(path)
-                    fingerprint.append((
+                    fingerprint.append(_stat_fingerprint_entry(
                         f'{root_key}/{relative_path}',
-                        _entry_type(entry_stat),
-                        entry_stat.st_size,
-                        entry_stat.st_mtime_ns,
+                        os.lstat(path),
                     ))
-        except (FileNotFoundError, PermissionError, ProcessLookupError) as error:
-            raise FilesystemSnapshotError(str(error)) from error
+                for name in files:
+                    path = os.path.join(current_root, name)
+                    if _is_ignored_file(path, name, ignored_names, ignored_paths):
+                        continue
+                    relative_path = os.path.relpath(path, root)
+                    fingerprint.append(_stat_fingerprint_entry(
+                        f'{root_key}/{relative_path}',
+                        os.lstat(path),
+                    ))
         except OSError as error:
             raise FilesystemSnapshotError(str(error)) from error
 
@@ -137,10 +163,14 @@ class IdleShutdownTimer:
         self._playback_detector = playback_detector
         self._ssh_detector = ssh_detector
         self._paths = paths if paths is not None else self._default_paths()
+        self._ignored_paths = self._default_ignored_paths()
         self._snapshotter = (
             snapshotter
             if snapshotter is not None
-            else lambda: filesystem_fingerprint(self._paths)
+            else lambda: filesystem_fingerprint(
+                self._paths,
+                ignored_paths=self._ignored_paths,
+            )
         )
         self._grace_seconds = grace_seconds
         self._shutdown_action = (
@@ -189,15 +219,29 @@ class IdleShutdownTimer:
             self._start_monitor(generation)
 
     @staticmethod
-    def _default_paths():
-        repository_root = os.path.abspath(os.path.join(
+    def _repository_root():
+        return os.path.abspath(os.path.join(
             os.path.dirname(__file__),
             '..',
             '..',
             '..',
             '..',
         ))
+
+    @classmethod
+    def _default_paths(cls):
+        repository_root = cls._repository_root()
         return [os.path.join(repository_root, path) for path in PATHS]
+
+    @classmethod
+    def _default_ignored_paths(cls):
+        token_file = cfg.getn('players', 'spotify', 'token_file', default=None)
+        if not isinstance(token_file, str) or not token_file:
+            return ()
+        expanded = os.path.expanduser(token_file)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(cls._repository_root(), 'src', 'jukebox', expanded)
+        return (os.path.abspath(expanded),)
 
     @staticmethod
     def _validate_timeout(wait_seconds, *, allow_disabled=False):

@@ -83,12 +83,14 @@ def fadeout_factory(monkeypatch):
             *,
             clock=None,
             get_volume=lambda: 110,
+            get_mute=None,
             set_volume=lambda volume: None,
             shutdown_action=lambda: None):
         timer = VolumeFadeoutAndShutdown(
             'timers.timer_fade_volume',
             clock=clock or FakeClock(),
             get_volume=get_volume,
+            get_mute=get_mute,
             set_volume=set_volume,
             shutdown_action=shutdown_action,
         )
@@ -332,3 +334,78 @@ def test_generic_multi_timer_has_no_remaining_consumers():
         if 'GenericMultiTimerClass' in path.read_text():
             references.append(path)
     assert references == []
+
+
+def test_immediate_worker_fire_before_schedule_returns_is_not_dropped(
+        fadeout_factory):
+    create, _, _ = fadeout_factory
+    clock = FakeClock()
+    writes = []
+    fired = threading.Event()
+
+    def write(volume):
+        writes.append(volume)
+        fired.set()
+
+    timer = create(clock=clock, set_volume=write)
+    real_start = timer._timer.start
+    delayed = {'once': True}
+
+    def slow_start(wait_seconds=None, restart=True):
+        real_start(0 if delayed['once'] else wait_seconds, restart=restart)
+        if delayed['once']:
+            delayed['once'] = False
+            # Give the started worker a chance to enter _on_timer before
+            # _schedule returns and records the worker generation.
+            time.sleep(0.05)
+
+    timer._timer.start = slow_start
+    timer.start(120)
+
+    assert fired.wait(1)
+    assert writes == [110]
+
+
+def test_fadeout_respects_manual_lowering_and_mute(fadeout_factory):
+    create, _, _ = fadeout_factory
+    clock = FakeClock()
+    state = {'volume': 110, 'muted': False}
+    writes = []
+    shutdowns = []
+
+    def write(volume):
+        writes.append(volume)
+        state['volume'] = volume
+
+    timer = create(
+        clock=clock,
+        get_volume=lambda: 0 if state['muted'] else state['volume'],
+        get_mute=lambda: state['muted'],
+        set_volume=write,
+        shutdown_action=lambda: shutdowns.append(True),
+    )
+    timer.start(120)
+
+    # Step 0 -> 110
+    clock.advance(10)
+    fire_scheduled_timer(timer)
+    # User lowers volume to 75; steps targeting 100, 90, 80 must not raise it.
+    state['volume'] = 75
+    for _ in range(3):
+        clock.advance(10)
+        fire_scheduled_timer(timer)
+    assert writes == [110]
+
+    # Step targeting 70 resumes lowering.
+    clock.advance(10)
+    fire_scheduled_timer(timer)
+    assert writes == [110, 70]
+
+    # User mutes; remaining steps must not call set_volume (which unmutes),
+    # yet shutdown still fires at the end.
+    state['muted'] = True
+    for _ in range(7):
+        clock.advance(10)
+        fire_scheduled_timer(timer)
+    assert writes == [110, 70]
+    assert shutdowns == [True]
