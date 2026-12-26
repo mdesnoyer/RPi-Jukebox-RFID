@@ -17,6 +17,7 @@ The local copy is kept to reduce unnecessary syncing.
 """
 
 import logging
+import shlex
 import subprocess
 import components.player
 import components.rfid.reader
@@ -62,12 +63,21 @@ class SyncRfidcards:
                 if not self._sync_on_rfid_scan_enabled:
                     logger.info("Sync on RFID scan deactivated")
                 self._sync_mode = cfg_sync_rfidcards.getn('sync_rfidcards', 'mode')
+                self._sync_is_mode_ssh = self._sync_mode == "ssh"
                 self._sync_remote_server = cfg_sync_rfidcards.getn('sync_rfidcards', 'credentials', 'server')
-                self._sync_remote_port = int(cfg_sync_rfidcards.getn('sync_rfidcards', 'credentials', 'port'))
-                self._sync_remote_timeout = int(cfg_sync_rfidcards.getn('sync_rfidcards', 'credentials', 'timeout'))
+                raw_port = cfg_sync_rfidcards.getn('sync_rfidcards', 'credentials', 'port', default=None)
+                if isinstance(raw_port, str):
+                    raw_port = raw_port.strip()
+                if raw_port in (None, ''):
+                    self._sync_remote_port = 22 if self._sync_is_mode_ssh else None
+                else:
+                    self._sync_remote_port = int(raw_port)
+                raw_timeout = cfg_sync_rfidcards.getn('sync_rfidcards', 'credentials', 'timeout', default=1)
+                if isinstance(raw_timeout, str):
+                    raw_timeout = raw_timeout.strip()
+                self._sync_remote_timeout = 1 if raw_timeout in (None, '') else int(raw_timeout)
                 self._sync_remote_path = cfg_sync_rfidcards.getn('sync_rfidcards', 'credentials', 'path')
 
-                self._sync_is_mode_ssh = self._sync_mode == "ssh"
                 if self._sync_is_mode_ssh:
                     self._sync_remote_ssh_user = cfg_sync_rfidcards.getn('sync_rfidcards', 'credentials', 'username')
 
@@ -285,6 +295,8 @@ class SyncRfidcards:
         return _files_synced
 
     def _is_server_reachable(self) -> bool:
+        if not self._sync_is_mode_ssh and (not self._sync_remote_server or self._sync_remote_port is None):
+            return True
         _host = self._sync_remote_server
         _port = self._sync_remote_port
         _timeout = self._sync_remote_timeout
@@ -311,7 +323,7 @@ class SyncRfidcards:
 
             _runresult = subprocess.run(['ssh',
                                     f"{_user}@{_host}", f"-p {_port}",
-                                    '[', '-f', f"'{path}'", ']'],
+                                    '[', '-f', shlex.quote(path), ']'],
                                 shell=False, check=False, capture_output=True, text=True)
 
             _result = _runresult.returncode == 0
@@ -329,7 +341,7 @@ class SyncRfidcards:
 
             _runresult = subprocess.run(['ssh',
                                     f"{_user}@{_host}", f"-p {_port}",
-                                    '[', '-d', f"'{path}'", ']'],
+                                    '[', '-d', shlex.quote(path), ']'],
                                 shell=False, check=False, capture_output=True, text=True)
 
             _result = _runresult.returncode == 0

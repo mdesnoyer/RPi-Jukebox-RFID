@@ -93,3 +93,54 @@ def test_sync_paths_protects_ssh_source_path(
         capture_output=True,
         text=True,
     )
+
+
+@pytest.mark.parametrize('port_yaml', ['', "''", "'   '"])
+def test_mount_mode_allows_blank_port(rfidcards, tmp_path, monkeypatch, port_yaml):
+    config_file = tmp_path / 'sync_rfidcards.yaml'
+    config_file.write_text(
+        'sync_rfidcards:\n'
+        '  on_rfid_scan_enabled: true\n'
+        '  mode: mount\n'
+        '  credentials:\n'
+        "    server: ''\n"
+        f'    port: {port_yaml}\n'
+        "    timeout: '   '\n"
+        f'    path: {tmp_path}\n'
+        "    username: ''\n",
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(
+        rfidcards.cfg_main,
+        'setndefault',
+        lambda *keys, value=None: True if keys == ('sync_rfidcards', 'enable') else str(config_file),
+    )
+    monkeypatch.setattr(rfidcards.components.rfid.reader.rfid_card_detect_callbacks, 'register', MagicMock())
+    monkeypatch.setattr(rfidcards.components.player.play_card_callbacks, 'register', MagicMock())
+
+    controller = rfidcards.SyncRfidcards()
+    assert controller._sync_remote_port is None
+    assert controller._is_server_reachable() is True
+
+
+def test_ssh_remote_checks_shell_quote_single_quotes(rfidcards, monkeypatch):
+    import shlex
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    monkeypatch.setattr(rfidcards.subprocess, 'run', fake_run)
+    controller = rfidcards.SyncRfidcards.__new__(rfidcards.SyncRfidcards)
+    controller._sync_is_mode_ssh = True
+    controller._sync_remote_ssh_user = 'pi'
+    controller._sync_remote_server = 'box.local'
+    controller._sync_remote_port = 22
+
+    tricky = "/srv/Bob's;id/track.mp3"
+    assert controller._is_file_remote(tricky) is True
+    assert controller._is_dir_remote(tricky) is True
+    assert calls[0][-2] == shlex.quote(tricky)
+    assert calls[1][-2] == shlex.quote(tricky)
