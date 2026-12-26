@@ -125,6 +125,114 @@ class JsonErrorHandler(tornado.web.RequestHandler):
         self.finish({'error': {'code': error.code, 'message': str(error)}})
 
 
+PLAYER_PACKAGES = frozenset({'player', 'playermpd'})
+MULTI_PROVIDER_LIST_METHODS = frozenset({'list_albums', 'list_library_items'})
+PLAY_CONTENT_METHODS = frozenset({'play_folder', 'play_card', 'play_album', 'play_single'})
+PROVIDER_ARG_INDEX = {
+    'list_albums': 0,
+    'list_library_items': 0,
+    'play_single': 1,
+    'get_single_coverart': 1,
+    'get_song_by_url': 1,
+    'play_card': 2,
+    'get_album_coverart': 3,
+    'play_album': 3,
+    'list_songs_by_artist_and_album': 3,
+}
+ACTIVE_BACKEND_CONTROL_METHODS = frozenset({
+    'play',
+    'stop',
+    'pause',
+    'prev',
+    'next',
+    'seek',
+    'rewind',
+    'replay',
+    'toggle',
+    'replay_if_stopped',
+    'shuffle',
+    'repeat',
+    'resume',
+    'remove',
+    'move',
+})
+
+
+def _has_spotify_uri(value):
+    return isinstance(value, str) and value.startswith('spotify:')
+
+
+def _positional_arg(args, index):
+    if isinstance(args, str):
+        return args if index == 0 else None
+    if isinstance(args, (list, tuple)) and len(args) > index:
+        return args[index]
+    return None
+
+
+def _targets_spotify_payload(kwargs, args):
+    if isinstance(kwargs, dict):
+        if kwargs.get('provider') == 'spotify':
+            return True
+        if any(_has_spotify_uri(kwargs.get(key)) for key in ('content_uri', 'song_url', 'folder')):
+            return True
+    if isinstance(args, str):
+        return _has_spotify_uri(args)
+    return isinstance(args, (list, tuple)) and any(_has_spotify_uri(value) for value in args)
+
+
+def _get_player_controller():
+    import jukebox.plugs as plugs
+    with plugs._lock_module:
+        for package in PLAYER_PACKAGES:
+            pack = plugs._PLUGINS.get(package)
+            ctrl = pack.plugins.get('ctrl') if pack is not None else None
+            if ctrl is not None:
+                return ctrl
+    return None
+
+
+def _get_active_player_backend(spotify_service=None):
+    player = getattr(spotify_service, 'player', None)
+    if player is not None and getattr(player, '_active', False):
+        return 'spotify'
+    ctrl = _get_player_controller()
+    getter = getattr(ctrl, 'get_active_backend', None)
+    if not callable(getter):
+        return None
+    try:
+        return getter()
+    except Exception:
+        return None
+
+
+def _uses_spotify_executor(request, active_backend=None):
+    kwargs = request.get('kwargs')
+    args = request.get('args')
+    if _targets_spotify_payload(kwargs, args):
+        return True
+    package = request.get('package')
+    method = request.get('method')
+    if package in PLAYER_PACKAGES or package is None:
+        provider = kwargs.get('provider') if isinstance(kwargs, dict) else None
+        if provider is None and method in PROVIDER_ARG_INDEX:
+            provider = _positional_arg(args, PROVIDER_ARG_INDEX[method])
+        if provider == 'spotify':
+            return True
+        if method in MULTI_PROVIDER_LIST_METHODS:
+            return not provider
+    if package not in PLAYER_PACKAGES:
+        return False
+    if method == 'select_backend':
+        target = kwargs.get('name') if isinstance(kwargs, dict) else None
+        if target is None:
+            target = _positional_arg(args, 0)
+        return target == 'spotify' or active_backend == 'spotify'
+    if active_backend == 'spotify':
+        return method in ACTIVE_BACKEND_CONTROL_METHODS or method in PLAY_CONTENT_METHODS
+    return False
+
+
 @tornado.web.stream_request_body
 class RpcHandler(tornado.web.RequestHandler):
     def prepare(self):
@@ -171,7 +279,13 @@ class RpcHandler(tornado.web.RequestHandler):
             self.finish({'error': 'RPC request must be an object.'})
             return
 
-        executor = self.settings['rpc_executor']
+        active_backend = _get_active_player_backend(self.settings.get('spotify_service'))
+        if _uses_spotify_executor(request, active_backend=active_backend):
+            executor = self.settings['spotify_executor']
+        elif request.get('package') in PLAYER_PACKAGES:
+            executor = self.settings['player_executor']
+        else:
+            executor = self.settings['rpc_executor']
         processor = self.settings['rpc_processor']
         response = await tornado.ioloop.IOLoop.current().run_in_executor(
             executor,
@@ -230,11 +344,26 @@ class StreamingJsonHandler(JsonErrorHandler):
 
 @tornado.web.stream_request_body
 class LibraryUploadHandler(JsonErrorHandler):
-    def initialize(self, library):
+    def initialize(self, library, executor=None):
         self.library = library
+        self.executor = executor or self.settings['rpc_executor']
         self.upload = None
+        self._closed = False
+        self._op_lock = threading.Lock()
 
-    def prepare(self):
+    def _run_locked(self, func, *args):
+        with self._op_lock:
+            return func(*args)
+
+    def _schedule_abort(self, upload):
+        if upload is None:
+            return
+        try:
+            self.executor.submit(self._run_locked, upload.abort)
+        except RuntimeError:
+            self._run_locked(upload.abort)
+
+    async def prepare(self):
         if self.request.method != 'PUT':
             return
         content_length = self.request.headers.get('Content-Length')
@@ -252,9 +381,19 @@ class LibraryUploadHandler(JsonErrorHandler):
                 return
 
         try:
-            folder = self.get_query_argument('folder')
-            file_name = self.get_query_argument('name')
-            self.upload = self.library.start_upload(folder, file_name)
+            folder = self.get_query_argument('folder', strip=False)
+            file_name = self.get_query_argument('name', strip=False)
+            upload = await tornado.ioloop.IOLoop.current().run_in_executor(
+                self.executor,
+                self._run_locked,
+                self.library.start_upload,
+                folder,
+                file_name,
+            )
+            if self._closed or self._finished:
+                self._schedule_abort(upload)
+                return
+            self.upload = upload
         except tornado.web.MissingArgumentError as error:
             self.set_status(400)
             self.finish({'error': {
@@ -264,39 +403,60 @@ class LibraryUploadHandler(JsonErrorHandler):
         except LibraryError as error:
             self.finish_library_error(error)
 
-    def data_received(self, chunk):
-        if self._finished or self.upload is None:
+    async def data_received(self, chunk):
+        if self._finished or self._closed or self.upload is None:
             return
+        upload = self.upload
         try:
-            self.upload.write(chunk)
+            await tornado.ioloop.IOLoop.current().run_in_executor(
+                self.executor,
+                self._run_locked,
+                upload.write,
+                chunk,
+            )
         except LibraryError as error:
-            self.upload.abort()
-            self.upload = None
-            self.finish_library_error(error)
+            if self.upload is upload:
+                self.upload = None
+            await tornado.ioloop.IOLoop.current().run_in_executor(
+                self.executor,
+                self._run_locked,
+                upload.abort,
+            )
+            if not self._finished and not self._closed:
+                self.finish_library_error(error)
 
-    def put(self):
-        if self._finished or self.upload is None:
+    async def put(self):
+        if self._finished or self._closed or self.upload is None:
             return
         upload = self.upload
         self.upload = None
         try:
-            upload.finish()
+            await tornado.ioloop.IOLoop.current().run_in_executor(
+                self.executor,
+                self._run_locked,
+                upload.finish,
+            )
         except LibraryError as error:
-            self.finish_library_error(error)
+            if not self._finished and not self._closed:
+                self.finish_library_error(error)
+            return
+        if self._finished or self._closed:
             return
         self.set_status(201)
         self.write({'path': upload.relative_path, 'size': upload.size})
 
     def on_connection_close(self):
-        if self.upload is not None:
-            self.upload.abort()
-            self.upload = None
+        self._closed = True
+        upload = self.upload
+        self.upload = None
+        self._schedule_abort(upload)
         super().on_connection_close()
 
     def on_finish(self):
-        if self.upload is not None:
-            self.upload.abort()
-            self.upload = None
+        self._closed = True
+        upload = self.upload
+        self.upload = None
+        self._schedule_abort(upload)
 
 
 @tornado.web.stream_request_body
@@ -333,7 +493,7 @@ class LibraryEntriesHandler(StreamingJsonHandler):
 
     async def get(self):
         try:
-            folder = self.get_query_argument('folder')
+            folder = self.get_query_argument('folder', strip=False)
             entries = await tornado.ioloop.IOLoop.current().run_in_executor(
                 self.executor,
                 self.library.list_entries,
@@ -385,8 +545,9 @@ class LibraryRefreshHandler(JsonErrorHandler):
 
 
 class SpotifyStatusHandler(JsonErrorHandler):
-    def initialize(self, spotify_service):
+    def initialize(self, spotify_service, executor=None):
         self.spotify_service = spotify_service
+        self.executor = executor or self.settings['spotify_executor']
 
     def get(self):
         if self.spotify_service is None:
@@ -400,9 +561,32 @@ class SpotifyStatusHandler(JsonErrorHandler):
             return
         self.write(self.spotify_service.status())
 
-    def delete(self):
-        if self.spotify_service is not None:
+    def _disconnect(self):
+        player = getattr(self.spotify_service, 'player', None)
+        if player is not None:
+            try:
+                player.stop()
+            except Exception as error:
+                logger.warning('Could not stop Spotify playback before disconnect: %s', error)
+        try:
             self.spotify_service.oauth.disconnect()
+        finally:
+            try:
+                reset_state = getattr(player, 'reset_state', None)
+                if callable(reset_state):
+                    reset_state()
+            finally:
+                ctrl = _get_player_controller()
+                clear_last_played = getattr(ctrl, 'clear_last_played', None)
+                if callable(clear_last_played):
+                    clear_last_played('spotify')
+
+    async def delete(self):
+        if self.spotify_service is not None:
+            await tornado.ioloop.IOLoop.current().run_in_executor(
+                self.executor,
+                self._disconnect,
+            )
         self.set_status(204)
         self.finish()
 
@@ -674,11 +858,17 @@ def make_application(
     library=None,
     library_executor=None,
     spotify_service=None,
+    spotify_executor=None,
+    player_executor=None,
 ):
     if library is None:
         library = create_music_library()
     if library_executor is None:
         library_executor = executor
+    if spotify_executor is None:
+        spotify_executor = executor
+    if player_executor is None:
+        player_executor = executor
     if spotify_service is None:
         from components.player.spotify_plugin import get_spotify_service
         spotify_service = get_spotify_service()
@@ -687,7 +877,11 @@ def make_application(
             (r'/api/v1/health', HealthHandler),
             (r'/api/v1/rpc', RpcHandler),
             (r'/api/v1/events', EventsHandler, {'broker': broker}),
-            (r'/api/v1/library/files', LibraryUploadHandler, {'library': library}),
+            (
+                r'/api/v1/library/files',
+                LibraryUploadHandler,
+                {'library': library, 'executor': library_executor},
+            ),
             (
                 r'/api/v1/library/folders',
                 LibraryFolderHandler,
@@ -706,7 +900,7 @@ def make_application(
             (
                 r'/api/v1/spotify',
                 SpotifyStatusHandler,
-                {'spotify_service': spotify_service},
+                {'spotify_service': spotify_service, 'executor': spotify_executor},
             ),
             (
                 r'/api/v1/spotify/oauth/start',
@@ -716,25 +910,28 @@ def make_application(
             (
                 r'/api/v1/spotify/oauth/complete',
                 SpotifyAuthorizationCompletionHandler,
-                {'spotify_service': spotify_service, 'executor': executor},
+                {'spotify_service': spotify_service, 'executor': spotify_executor},
             ),
             (
                 r'/api/v1/spotify/library',
                 SpotifyLibraryHandler,
-                {'spotify_service': spotify_service, 'executor': executor},
+                {'spotify_service': spotify_service, 'executor': spotify_executor},
             ),
             (
                 r'/api/v1/spotify/library/items',
                 SpotifyLibraryItemsHandler,
-                {'spotify_service': spotify_service, 'executor': executor},
+                {'spotify_service': spotify_service, 'executor': spotify_executor},
             ),
             (
                 r'/api/v1/spotify/oauth/callback',
                 SpotifyCallbackHandler,
-                {'spotify_service': spotify_service, 'executor': executor},
+                {'spotify_service': spotify_service, 'executor': spotify_executor},
             ),
         ],
         rpc_executor=executor,
+        player_executor=player_executor,
+        spotify_executor=spotify_executor,
+        spotify_service=spotify_service,
         rpc_processor=rpc_processor,
         websocket_max_message_size=MAX_MESSAGE_SIZE,
         websocket_ping_interval=PING_INTERVAL_SECONDS,
@@ -756,7 +953,9 @@ class ApiServer(threading.Thread):
         self._http_server = None
         self._subscription = None
         self._executor = None
+        self._player_executor = None
         self._library_executor = None
+        self._spotify_executor = None
         self._stopping = False
 
     def start_and_wait(self, timeout=5):
@@ -770,12 +969,16 @@ class ApiServer(threading.Thread):
         asyncio.set_event_loop(asyncio.new_event_loop())
         self._io_loop = tornado.ioloop.IOLoop.current()
         try:
-            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ApiRpc')
+            self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ApiRpc')
+            self._player_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ApiPlayer')
             self._library_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ApiLibrary')
+            self._spotify_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ApiSpotify')
             application = make_application(
                 self.broker,
                 self._executor,
                 library_executor=self._library_executor,
+                spotify_executor=self._spotify_executor,
+                player_executor=self._player_executor,
             )
             self._http_server = tornado.httpserver.HTTPServer(
                 application,
@@ -837,6 +1040,12 @@ class ApiServer(threading.Thread):
         if self._executor is not None:
             self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
+        if self._player_executor is not None:
+            self._player_executor.shutdown(wait=False, cancel_futures=True)
+            self._player_executor = None
         if self._library_executor is not None:
             self._library_executor.shutdown(wait=False, cancel_futures=True)
             self._library_executor = None
+        if self._spotify_executor is not None:
+            self._spotify_executor.shutdown(wait=False, cancel_futures=True)
+            self._spotify_executor = None

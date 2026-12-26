@@ -78,7 +78,17 @@ class JukeBox:
         if self._signal_cnt == 1:
             # Put the shutdown procedure into a thread, so we can make a time-out on it
             # Cannot use threading.Timer for the timeout, as sys.exit() must be called from main thread
-            t = threading.Thread(target=self.exit_gracefully, args=[esignal, timeout], daemon=True, name="ShutdownThread")
+            shutdown_failed = False
+
+            def _run_shutdown():
+                nonlocal shutdown_failed
+                try:
+                    self.exit_gracefully(esignal, timeout)
+                except Exception:
+                    shutdown_failed = True
+                    logger.exception("Unhandled error during graceful shutdown")
+
+            t = threading.Thread(target=_run_shutdown, daemon=True, name="ShutdownThread")
             t.start()
             t.join(timeout)
             if t.is_alive():
@@ -89,6 +99,8 @@ class JukeBox:
                 # Let's see which threads did not exit properly in time
                 logger.error(f"Active Threads = {threading.enumerate()}")
                 sys.exit(1)
+            if shutdown_failed:
+                sys.exit(1)
             logger.info(f"Shutdown time: {((time.time_ns() - time_start) / 1000000.0):.3f} ms")
             sys.exit(0)
         elif self._signal_cnt == 2:
@@ -96,30 +108,80 @@ class JukeBox:
         if self._signal_cnt == 3:
             sys.exit(1)
 
+    @staticmethod
+    def _run_bounded_step(name, timeout, target, /, *args, **kwargs):
+        result = []
+
+        def _runner():
+            try:
+                result.append(target(*args, **kwargs))
+            except Exception:
+                logger.exception(f"Shutdown step '{name}' raised an unexpected error")
+
+        worker = threading.Thread(target=_runner, daemon=True, name=name)
+        worker.start()
+        worker.join(max(0.0, timeout))
+        if worker.is_alive():
+            return False, None
+        return True, (result[0] if result else None)
+
     def exit_gracefully(self, esignal, timeout):
         msg = f"Closing down JukeBox {cfg.getn('system', 'box_name', default='Unnamed')}"
         print(msg)
         logger.info(msg)
+        total_timeout = max(0.0, float(timeout))
+        deadline = time.monotonic() + total_timeout
+        save_reserve = min(0.5, total_timeout * 0.2)
+        join_margin = min(0.1, total_timeout * 0.05)
+        save_by = deadline - save_reserve
+        join_by = deadline - join_margin
+
         # (1) Stop taking commands from RPC
+        api_timeout = max(0.05, min(1.5, total_timeout * 0.25))
         if self.api_server is not None:
-            self.api_server.terminate()
-        # (2) Stop the music
-        plugin.call_ignore_errors('player', 'ctrl', 'stop')
-        # (3) Call exit functions of all plugins -> return list of threads we should to wait for before shutting down
-        # Note about the data format:
-        # Potentially nested list since each function may return a list of threads -> flatten
-        # Some functions may return None: filter those
-        # thread_list = [t for t in flatten(plugin.close_down(signal_id=esignal)) if t is not None]
-        thread_list = list(filter(lambda x: x is not None, flatten(plugin.close_down(signal_id=esignal))))
+            finished, _ = self._run_bounded_step(
+                'ShutdownApiServer',
+                api_timeout,
+                self.api_server.terminate,
+                timeout=api_timeout,
+            )
+            if not finished:
+                logger.warning(f"API server stop did not finish within {api_timeout:.2f} s; continuing shutdown")
+        # (2) Stop the music without letting a stalled remote backend block saving state
+        stop_timeout = max(0.05, min(1.5, (save_by - time.monotonic()) * 0.5))
+        finished, _ = self._run_bounded_step(
+            'ShutdownStopPlayer',
+            stop_timeout,
+            plugin.call_ignore_errors,
+            'player',
+            'ctrl',
+            'stop',
+        )
+        if not finished:
+            logger.warning(f"Player stop did not finish within {stop_timeout:.2f} s; continuing shutdown")
+        # (3) Call exit functions of all plugins without letting a stalled backend block saving state
+        close_timeout = max(0.05, min(1.5, save_by - time.monotonic()))
+        finished, raw_threads = self._run_bounded_step(
+            'ShutdownClosePlugins',
+            close_timeout,
+            plugin.close_down,
+            signal_id=esignal,
+        )
+        if not finished:
+            logger.warning(f"Plugin close_down did not finish within {close_timeout:.2f} s; continuing shutdown")
+            thread_list = []
+        else:
+            thread_list = list(filter(lambda x: x is not None, flatten(raw_threads or [])))
         # (4) Save all nonvolatile data
         self.nvm.save_all()
         cfg.save(only_if_changed=True)
-        # (5) Wait for open threads to close
-        # Note: Not waiting for ALL open threads, but only for those threads that are returned by the
-        # @plugin.atexit-registered functions of the plugin modules
-        logger.debug(f"Waiting {timeout}s for @plugin.atexit-threads to complete: {thread_list}")
+        # (5) Wait for open threads to close within the remaining shutdown budget
+        logger.debug(f"Waiting for @plugin.atexit-threads to complete: {thread_list}")
         for t in thread_list:
-            t.join()
+            remaining = max(0.0, join_by - time.monotonic())
+            t.join(remaining)
+            if callable(getattr(t, 'is_alive', None)) and t.is_alive():
+                logger.warning(f"Shutdown thread {getattr(t, 'name', t)!r} did not finish within {total_timeout:.2f} s")
 
         logger.debug("All @plugin.atexit threads closed")
         # (6) Say goodbye

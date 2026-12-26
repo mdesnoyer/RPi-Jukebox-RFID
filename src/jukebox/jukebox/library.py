@@ -144,6 +144,8 @@ class UploadSession:
         self._completed = False
 
     def write(self, chunk):
+        if self._stream is None:
+            raise LibraryError(409, 'upload_closed', 'This upload has already been closed.')
         if self.size + len(chunk) > MAX_UPLOAD_SIZE:
             raise LibraryError(413, 'file_too_large', 'Files are limited to 1 GiB.')
         try:
@@ -153,6 +155,8 @@ class UploadSession:
             raise _operation_error(error, f"write '{self.target.name}'") from error
 
     def finish(self):
+        if self._stream is None:
+            raise LibraryError(409, 'upload_closed', 'This upload has already been closed.')
         try:
             self._stream.flush()
             os.fsync(self._stream.fileno())

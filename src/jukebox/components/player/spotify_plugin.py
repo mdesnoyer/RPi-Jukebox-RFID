@@ -48,7 +48,9 @@ def configure_spotify(player_ctrl):
     _spotify_service.enabled = bool(enabled)
 
     if enabled:
-        player_ctrl.register_backend('spotify', SpotifyPlayer(_spotify_service, poll_interval=5.0))
+        player = SpotifyPlayer(_spotify_service, poll_interval=5.0)
+        _spotify_service.player = player
+        player_ctrl.register_backend('spotify', player)
         logger.info("Enabled Spotify player backend for device '%s'", device_name)
     return _spotify_service
 
