@@ -1,5 +1,6 @@
 import json
 import stat
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlparse
@@ -732,3 +733,169 @@ def test_web_api_logs_hourly_request_count(caplog):
         api.get('/me/player')
 
     assert 'Spotify API: 3 requests in the last 60 min' in caplog.text
+
+
+def test_oauth_token_refresh_does_not_block_status_or_authorization_url(tmp_path):
+    token_store = SpotifyTokenStore(tmp_path / 'tokens.json')
+    token_store.save({
+        'access_token': 'old',
+        'refresh_token': 'refresh',
+        'expires_at': 0,
+    })
+    request_started = threading.Event()
+    release_request = threading.Event()
+
+    class BlockingSession:
+        def post(self, url, **kwargs):
+            request_started.set()
+            assert release_request.wait(2)
+            return FakeResponse({'access_token': 'new', 'expires_in': 3600})
+
+    oauth = SpotifyOAuth(
+        'client-id',
+        'https://box.example/callback',
+        token_store,
+        session=BlockingSession(),
+        clock=lambda: 1000,
+    )
+    result = []
+    worker = threading.Thread(target=lambda: result.append(oauth.access_token()))
+    worker.start()
+    assert request_started.wait(1)
+
+    status_done = threading.Event()
+    url_done = threading.Event()
+
+    def check_non_blocking():
+        assert oauth.status()['connected'] is True
+        status_done.set()
+        assert oauth.authorization_url().startswith('https://accounts.spotify.com/authorize?')
+        url_done.set()
+
+    caller = threading.Thread(target=check_non_blocking)
+    caller.start()
+    assert status_done.wait(0.5), 'oauth.status() blocked on in-flight token refresh'
+    assert url_done.wait(0.5), 'oauth.authorization_url() blocked on in-flight token refresh'
+    caller.join(1)
+
+    release_request.set()
+    worker.join(1)
+    assert result == ['new']
+
+
+def test_oauth_clears_tokens_when_refresh_token_is_revoked(tmp_path):
+    token_path = tmp_path / 'tokens.json'
+    token_store = SpotifyTokenStore(token_path)
+    token_store.save({
+        'access_token': 'old',
+        'refresh_token': 'revoked-refresh',
+        'expires_at': 0,
+    })
+    # Transient 503 must keep tokens intact; invalid_grant must clear them.
+    session = FakeSession([
+        FakeResponse({'error': 'server_error'}, status=503),
+        FakeResponse({
+            'error': 'invalid_grant',
+            'error_description': 'Refresh token revoked',
+        }, status=400),
+    ])
+    oauth = SpotifyOAuth(
+        'client-id',
+        'https://box.example/callback',
+        token_store,
+        session=session,
+        clock=lambda: 1000,
+    )
+
+    with pytest.raises(SpotifyError):
+        oauth.access_token()
+    assert oauth.connected is True
+    assert token_path.exists()
+
+    with pytest.raises(SpotifyError):
+        oauth.access_token()
+    assert oauth.connected is False
+    assert not token_path.exists()
+
+
+def test_oauth_disconnect_during_refresh_does_not_restore_tokens(tmp_path):
+    token_path = tmp_path / 'tokens.json'
+    token_store = SpotifyTokenStore(token_path)
+    token_store.save({
+        'access_token': 'old',
+        'refresh_token': 'refresh',
+        'expires_at': 0,
+    })
+    request_started = threading.Event()
+    release_request = threading.Event()
+
+    class BlockingSession:
+        def post(self, url, **kwargs):
+            request_started.set()
+            assert release_request.wait(2)
+            return FakeResponse({'access_token': 'new', 'expires_in': 3600})
+
+    oauth = SpotifyOAuth(
+        'client-id',
+        'https://box.example/callback',
+        token_store,
+        session=BlockingSession(),
+        clock=lambda: 1000,
+    )
+    errors = []
+
+    def run_refresh():
+        try:
+            oauth.access_token()
+        except SpotifyError as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=run_refresh)
+    worker.start()
+    assert request_started.wait(1)
+
+    disconnect_thread = threading.Thread(target=oauth.disconnect)
+    disconnect_thread.start()
+    disconnect_thread.join(0.5)
+    assert not disconnect_thread.is_alive()
+
+    release_request.set()
+    worker.join(1)
+    assert errors and errors[0].code == 'spotify_not_connected'
+    assert oauth.connected is False
+    assert not token_path.exists()
+
+
+def test_unreadable_library_store_does_not_fall_back_to_account_mode(tmp_path):
+    path = tmp_path / 'spotify_library.json'
+    path.write_text('{corrupt json', encoding='utf-8')
+    store = SpotifyLibraryStore(path)
+    api = FakeCuratedApi()
+    library = SpotifyLibrary(api, store)
+    catalog = SpotifyCatalog(api, library)
+
+    with pytest.raises(SpotifyError) as error:
+        store.state()
+    assert error.value.code == 'spotify_library_unreadable'
+
+    with pytest.raises(SpotifyError):
+        catalog.list_library_items()
+
+    # Unknown mode values also fail closed to curated instead of account.
+    path.write_text(json.dumps({'mode': 'unexpected', 'items': []}), encoding='utf-8')
+    assert store.state()['mode'] == 'curated'
+
+    # Invalid UTF-8 bytes fail safely for both library store and token store.
+    path.write_bytes(b'\xff\xfe\x00\x01')
+    with pytest.raises(SpotifyError) as utf8_error:
+        store.state()
+    assert utf8_error.value.code == 'spotify_library_unreadable'
+    assert SpotifyTokenStore(path).load() is None
+
+    # Non-list items fail closed; null items normalize to empty list.
+    path.write_text(json.dumps({'mode': 'curated', 'items': None}), encoding='utf-8')
+    assert store.state() == {'mode': 'curated', 'items': []}
+    path.write_text(json.dumps({'mode': 'curated', 'items': 'bad'}), encoding='utf-8')
+    with pytest.raises(SpotifyError) as items_error:
+        store.state()
+    assert items_error.value.code == 'spotify_library_unreadable'
