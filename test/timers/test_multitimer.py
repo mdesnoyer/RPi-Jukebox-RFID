@@ -193,3 +193,33 @@ def test_close_joins_workers_and_prevents_later_starts(publisher):
     timer.start(0)
     assert timer.timer_thread is worker
     assert not worker.is_alive()
+
+
+def test_callback_releases_timer_lock_to_avoid_lock_inversion(publisher):
+    external_lock = threading.Lock()
+    callback_entered = threading.Event()
+    external_acquired = threading.Event()
+    callback_done = threading.Event()
+
+    def callback():
+        callback_entered.set()
+        assert external_acquired.wait(1)
+        with external_lock:
+            callback_done.set()
+
+    timer = GenericTimerClass('test.no_deadlock', 0.01, callback)
+    timer.start()
+    assert callback_entered.wait(1)
+
+    # Simulate an RPC holding plugs._lock_module while cancelling the timer
+    # whose callback is waiting to acquire plugs._lock_module.
+    with external_lock:
+        external_acquired.set()
+        cancel_thread = threading.Thread(target=timer.cancel)
+        cancel_thread.start()
+        cancel_thread.join(1)
+        assert not cancel_thread.is_alive()
+
+    assert callback_done.wait(1)
+    assert not timer.is_alive()
+    timer.close()
