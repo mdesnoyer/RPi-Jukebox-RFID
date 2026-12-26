@@ -568,10 +568,15 @@ class SpotifyCatalog:
     """Expose the user's saved Spotify content in the player catalog shape."""
 
     SAVED_TRACKS_URI = 'spotify:collection:tracks'
+    COVER_CACHE_TTL_SECONDS = 300
+    COVER_CACHE_MAX_ENTRIES = 512
 
-    def __init__(self, api, library=None):
+    def __init__(self, api, library=None, *, clock=time.monotonic):
         self.api = api
         self.library = library
+        self._clock = clock
+        self._cover_cache = {}
+        self._cover_lock = threading.Lock()
 
     def list_albums(self):
         return self.list_library_items()
@@ -612,7 +617,7 @@ class SpotifyCatalog:
                     'album': 'Liked Songs',
                     'provider': 'spotify',
                     'content_uri': self.SAVED_TRACKS_URI,
-                    'cover_url': None,
+                    'cover_url': self._first_saved_track_cover(saved_tracks),
                     'content_type': 'collection',
                 })
         return result
@@ -666,13 +671,70 @@ class SpotifyCatalog:
             )
         return self._track_entry(self.api.get(f'/tracks/{spotify_id}'))
 
+    def get_cover_url(self, content_uri):
+        """Return a cover image URL without paginating entire collections."""
+        if not content_uri:
+            return None
+        now = self._clock()
+        with self._cover_lock:
+            cached = self._cover_cache.get(content_uri)
+            if cached is not None and cached[1] > now:
+                return cached[0]
+
+        cover_url = self._fetch_cover_url(content_uri)
+        with self._cover_lock:
+            if len(self._cover_cache) >= self.COVER_CACHE_MAX_ENTRIES:
+                self._cover_cache.clear()
+            self._cover_cache[content_uri] = (
+                cover_url,
+                self._clock() + self.COVER_CACHE_TTL_SECONDS,
+            )
+        return cover_url
+
+    def _fetch_cover_url(self, content_uri):
+        if content_uri == self.SAVED_TRACKS_URI:
+            saved_tracks = self.api.get('/me/tracks', params={'limit': 1})
+            return self._first_saved_track_cover(saved_tracks)
+        uri_type, spotify_id = _parse_spotify_uri(content_uri)
+        if uri_type == 'album':
+            metadata = self.api.get(f'/albums/{spotify_id}') or {}
+            return _first_image(metadata.get('images'))
+        if uri_type == 'playlist':
+            metadata = self.api.get(f'/playlists/{spotify_id}', params={'fields': 'images'}) or {}
+            return _first_image(metadata.get('images'))
+        if uri_type == 'track':
+            return self.get_song(content_uri).get('cover_url')
+        raise SpotifyError(
+            f"Unsupported Spotify library URI '{content_uri}'.",
+            code='unsupported_spotify_uri',
+        )
+
+    @staticmethod
+    def _first_saved_track_cover(saved_tracks):
+        items = (saved_tracks or {}).get('items') or []
+        for item in items:
+            track = (item or {}).get('track') or {}
+            cover_url = _first_image((track.get('album') or {}).get('images'))
+            if cover_url:
+                return cover_url
+        return None
+
     def saved_track_uris(self, limit=100):
-        items = self.api.paginate('/me/tracks', params={'limit': 50})
-        return [
-            item['track']['uri']
-            for item in items[:limit]
-            if item.get('track', {}).get('uri')
-        ]
+        if limit <= 0:
+            return []
+        uris = []
+        page = self.api.get('/me/tracks', params={'limit': min(50, limit)})
+        while isinstance(page, dict) and len(uris) < limit:
+            for item in (page.get('items') or []):
+                track = (item or {}).get('track') or {}
+                uri = track.get('uri')
+                if uri:
+                    uris.append(uri)
+                    if len(uris) >= limit:
+                        return uris
+            next_page = page.get('next')
+            page = self.api.get(next_page) if next_page else None
+        return uris
 
     @staticmethod
     def _album_entry(album):
