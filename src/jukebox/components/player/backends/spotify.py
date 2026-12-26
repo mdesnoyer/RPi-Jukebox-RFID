@@ -163,12 +163,7 @@ class SpotifyPlayer:
         return self.catalog.get_song(song_url).get('cover_url')
 
     def get_album_coverart(self, albumartist, album, content_uri=None):
-        songs = self.catalog.list_songs(
-            content_uri,
-            albumartist=albumartist,
-            album=album,
-        )
-        return songs[0].get('cover_url') if songs else None
+        return self.catalog.get_cover_url(content_uri)
 
     def playerstatus(self):
         return self._status

@@ -732,3 +732,95 @@ def test_web_api_logs_hourly_request_count(caplog):
         api.get('/me/player')
 
     assert 'Spotify API: 3 requests in the last 60 min' in caplog.text
+
+
+def test_liked_songs_cover_art_fetches_single_track_and_caches(monkeypatch):
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    calls = []
+
+    class TrackingApi:
+        def get(self, path, params=None):
+            calls.append((path, params))
+            if path == '/me/tracks':
+                return {
+                    'total': 500,
+                    'items': [{
+                        'track': {
+                            'uri': 'spotify:track:1',
+                            'album': {'images': [{'url': 'https://images/liked.jpg'}]},
+                        },
+                    }],
+                    'next': 'https://api.spotify.com/v1/me/tracks?offset=1',
+                }
+            raise AssertionError(f'Unexpected GET {path}')
+
+        def paginate(self, path, **kwargs):
+            raise AssertionError(f'Cover lookup must not paginate {path}')
+
+    catalog = SpotifyCatalog(TrackingApi())
+    entries = catalog.list_library_items(['collection'])
+    assert entries == [{
+        'albumartist': 'Spotify',
+        'album': 'Liked Songs',
+        'provider': 'spotify',
+        'content_uri': SpotifyCatalog.SAVED_TRACKS_URI,
+        'cover_url': 'https://images/liked.jpg',
+        'content_type': 'collection',
+    }]
+
+    calls.clear()
+    service = SimpleNamespace(
+        api=catalog.api,
+        catalog=catalog,
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    player = SpotifyPlayer(service)
+
+    assert player.get_album_coverart('Spotify', 'Liked Songs', SpotifyCatalog.SAVED_TRACKS_URI) == (
+        'https://images/liked.jpg'
+    )
+    assert player.get_album_coverart('Spotify', 'Liked Songs', SpotifyCatalog.SAVED_TRACKS_URI) == (
+        'https://images/liked.jpg'
+    )
+    assert calls == [('/me/tracks', {'limit': 1})]
+
+
+def test_saved_track_uris_stops_at_limit_and_skips_null_tracks():
+    calls = []
+
+    class PagedApi:
+        def get(self, path, params=None):
+            calls.append((path, params))
+            if path == '/me/tracks':
+                return {
+                    'items': [
+                        {'track': {'uri': 'spotify:track:1'}},
+                        {'track': None},
+                        {'track': {'uri': 'spotify:track:2'}},
+                    ],
+                    'next': 'page-2',
+                }
+            if path == 'page-2':
+                return {
+                    'items': [
+                        {'track': {'uri': 'spotify:track:3'}},
+                        {'track': {'uri': 'spotify:track:4'}},
+                    ],
+                    'next': 'page-3',
+                }
+            raise AssertionError(f'Fetched extra page {path}')
+
+        def paginate(self, path, **kwargs):
+            raise AssertionError('saved_track_uris must not fetch every page before slicing')
+
+    catalog = SpotifyCatalog(PagedApi())
+    assert catalog.saved_track_uris(limit=3) == [
+        'spotify:track:1',
+        'spotify:track:2',
+        'spotify:track:3',
+    ]
+    assert calls == [('/me/tracks', {'limit': 3}), ('page-2', None)]
+
+    null_items_api = SimpleNamespace(get=lambda path, params=None: {'items': None, 'next': None})
+    assert SpotifyCatalog(null_items_api).saved_track_uris(limit=5) == []
