@@ -254,8 +254,18 @@ class SpotifyPlayer:
                 json_body=body,
             )
 
-    def _ensure_device(self):
-        devices = self.api.get('/me/player/devices').get('devices', [])
+    def prepare_playback(self):
+        """Verify connection and target device before stopping another backend."""
+        if not self.service.oauth.connected:
+            raise SpotifyError(
+                'Connect a Spotify account before using this feature.',
+                status=401,
+                code='spotify_not_connected',
+            )
+        self._ensure_device(transfer=False)
+
+    def _ensure_device(self, *, transfer=True):
+        devices = (self.api.get('/me/player/devices') or {}).get('devices', [])
         matching = next(
             (device for device in devices if device.get('name') == self.device_name),
             None,
@@ -267,7 +277,7 @@ class SpotifyPlayer:
                 code='spotify_device_unavailable',
             )
         self._device_id = matching['id']
-        transferred = not matching.get('is_active')
+        transferred = transfer and not matching.get('is_active')
         if transferred:
             self.api.put(
                 '/me/player',

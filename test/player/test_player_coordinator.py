@@ -390,3 +390,206 @@ def test_exit_closes_all_backends_in_reverse_registration_order():
     coordinator.register_backend('second', second)
 
     assert coordinator.exit() == [sentinel.second, sentinel.first]
+
+
+def test_failed_prepare_playback_keeps_previous_backend_playing():
+    local = backend_with(set_active=Mock())
+    streaming = backend_with(
+        set_active=Mock(),
+        prepare_playback=Mock(side_effect=RuntimeError('device unavailable')),
+        play_album=Mock(),
+    )
+    coordinator = PlayerCoordinator()
+    coordinator.register_backend('mpd', local)
+    coordinator.register_backend('spotify', streaming)
+
+    with pytest.raises(RuntimeError, match='device unavailable'):
+        coordinator.play_album('Artist', 'Album', content_uri='spotify:album:1', provider='spotify')
+
+    local.stop.assert_not_called()
+    streaming.play_album.assert_not_called()
+    assert coordinator.get_active_backend() == 'mpd'
+
+
+def test_failed_play_after_switch_restores_previous_active_backend():
+    local = backend_with(set_active=Mock())
+    streaming = backend_with(
+        set_active=Mock(),
+        play_single=Mock(side_effect=RuntimeError('play failed')),
+    )
+    coordinator = PlayerCoordinator()
+    coordinator.register_backend('mpd', local)
+    coordinator.register_backend('spotify', streaming)
+
+    with pytest.raises(RuntimeError, match='play failed'):
+        coordinator.play_single('spotify:track:1', provider='spotify')
+
+    assert coordinator.get_active_backend() == 'mpd'
+    assert local.set_active.call_args_list[-1] == call(True)
+    assert streaming.set_active.call_args_list[-1] == call(False)
+
+
+def test_play_folder_and_play_album_support_second_swipe_and_callbacks(monkeypatch):
+    import components.player.coordinator as coordinator_mod
+
+    monkeypatch.setattr(
+        coordinator_mod.cfg,
+        'getn',
+        lambda *keys, default=None: 'toggle' if keys == ('playermpd', 'second_swipe_action', 'alias') else default,
+    )
+    events = []
+    callbacks = PlayContentCallbacks('test_callbacks', logging.getLogger(__name__))
+    callbacks.register(lambda content, state: events.append((content, state)))
+
+    last_folder = {'name': None}
+
+    def start_local_folder(folder, recursive=False):
+        last_folder['name'] = folder
+
+    local = backend_with(
+        is_second_swipe=Mock(side_effect=lambda folder: last_folder['name'] == folder),
+        play_folder=Mock(side_effect=start_local_folder),
+        play_second_swipe=Mock(),
+        toggle=Mock(),
+    )
+    spotify = backend_with(
+        play_album=Mock(),
+        play_single=Mock(),
+        toggle=Mock(),
+    )
+    coordinator = PlayerCoordinator(callbacks)
+    coordinator.register_backend('mpd', local)
+    coordinator.register_backend('spotify', spotify)
+
+    coordinator.play_folder('stories', recursive=True)
+    coordinator.play_folder('stories', recursive=True)
+    assert local.play_folder.call_count == 1
+    assert local.play_second_swipe.call_count == 1
+    assert events == [
+        ('stories', PlayCardState.firstSwipe),
+        ('stories', PlayCardState.secondSwipe),
+    ]
+
+    # When the backend reports the playlist changed externally, do not run second-swipe.
+    last_folder['name'] = None
+    coordinator.play_card('stories')
+    assert local.play_folder.call_count == 2
+    assert local.play_second_swipe.call_count == 1
+
+    coordinator.play_album('Artist', 'Album', content_uri='spotify:album:123', provider='spotify')
+    coordinator.play_album('Artist', 'Album', content_uri='spotify:album:123', provider='spotify')
+    assert spotify.play_album.call_count == 1
+    assert spotify.toggle.call_count == 1
+
+    # play_card also routes Spotify URIs to the Spotify backend.
+    coordinator.play_card('spotify:playlist:456')
+    spotify.play_album.assert_called_with('', '', 'spotify:playlist:456')
+
+
+@pytest.mark.parametrize(
+    ('alias', 'expected_method'),
+    [
+        ('toggle', 'toggle'),
+        ('play', 'play'),
+        ('skip', 'next'),
+        ('rewind', 'rewind'),
+        ('replay', 'replay'),
+        ('replay_if_stopped', 'replay_if_stopped'),
+        ('none', 'play_album'),
+    ],
+)
+def test_second_swipe_matches_all_mpd_aliases(monkeypatch, alias, expected_method):
+    import components.player.coordinator as coordinator_mod
+
+    monkeypatch.setattr(
+        coordinator_mod.cfg,
+        'getn',
+        lambda *keys, default=None: alias if keys == ('playermpd', 'second_swipe_action', 'alias') else default,
+    )
+    calls = []
+    spotify = backend_with(
+        play_album=Mock(side_effect=lambda *a: calls.append('play_album')),
+        toggle=Mock(side_effect=lambda: calls.append('toggle')),
+        play=Mock(side_effect=lambda: calls.append('play')),
+        next=Mock(side_effect=lambda: calls.append('next')),
+        rewind=Mock(side_effect=lambda: calls.append('rewind')),
+        replay=Mock(side_effect=lambda: calls.append('replay')),
+        replay_if_stopped=Mock(side_effect=lambda: calls.append('replay_if_stopped')),
+    )
+    coordinator = PlayerCoordinator()
+    coordinator.register_backend('spotify', spotify, make_active=True)
+
+    coordinator.play_album('A', 'B', content_uri='spotify:album:1', provider='spotify')
+    coordinator.play_album('A', 'B', content_uri='spotify:album:1', provider='spotify')
+    assert calls == ['play_album', expected_method]
+
+
+def test_second_swipe_supports_custom_rpc_action(monkeypatch):
+    import components.player.coordinator as coordinator_mod
+
+    action_cfg = {
+        'alias': 'custom',
+        'package': 'volume',
+        'plugin': 'ctrl',
+        'method': 'mute',
+        'args': [1],
+        'kwargs': {'toggle': True},
+    }
+
+    def fake_getn(*keys, default=None):
+        if keys == ('playermpd', 'second_swipe_action', 'alias'):
+            return 'custom'
+        if keys == ('playermpd', 'second_swipe_action'):
+            return action_cfg
+        return default
+
+    called = []
+    monkeypatch.setattr(coordinator_mod.cfg, 'getn', fake_getn)
+    monkeypatch.setattr(
+        coordinator_mod.plugs,
+        'call_ignore_errors',
+        lambda pkg, plugin, method, *, args=(), kwargs=None: called.append((pkg, plugin, method, args, kwargs)),
+    )
+    spotify = backend_with(play_album=Mock())
+    coordinator = PlayerCoordinator()
+    coordinator.register_backend('spotify', spotify, make_active=True)
+
+    coordinator.play_album('A', 'B', content_uri='spotify:album:1', provider='spotify')
+    coordinator.play_album('A', 'B', content_uri='spotify:album:1', provider='spotify')
+    assert spotify.play_album.call_count == 1
+    assert called == [('volume', 'ctrl', 'mute', [1], {'toggle': True})]
+
+
+def test_second_swipe_resets_after_backend_loses_last_playback_or_clear(monkeypatch):
+    import components.player.coordinator as coordinator_mod
+
+    monkeypatch.setattr(
+        coordinator_mod.cfg,
+        'getn',
+        lambda *keys, default=None: 'replay_if_stopped'
+        if keys == ('playermpd', 'second_swipe_action', 'alias')
+        else default,
+    )
+    has_last = {'value': True}
+    spotify = backend_with(
+        play_album=Mock(),
+        replay_if_stopped=Mock(),
+        has_last_playback=lambda: has_last['value'],
+    )
+    coordinator = PlayerCoordinator()
+    coordinator.register_backend('spotify', spotify, make_active=True)
+
+    coordinator.play_album('A', 'B', content_uri='spotify:album:1', provider='spotify')
+    has_last['value'] = False
+    coordinator.play_album('A', 'B', content_uri='spotify:album:1', provider='spotify')
+    assert spotify.play_album.call_count == 2
+    assert spotify.replay_if_stopped.call_count == 0
+
+    has_last['value'] = True
+    coordinator.clear_last_played('mpd')
+    coordinator.play_album('A', 'B', content_uri='spotify:album:1', provider='spotify')
+    assert spotify.replay_if_stopped.call_count == 1
+
+    coordinator.clear_last_played('spotify')
+    coordinator.play_album('A', 'B', content_uri='spotify:album:1', provider='spotify')
+    assert spotify.play_album.call_count == 3
