@@ -192,10 +192,10 @@ mqtt: MQTT
 mqtt_client: paho_mqtt.Client
 
 
-def on_connect(client, userdata, flags, rc):
+def on_connect(client, userdata, flags, reason_code, properties=None):
     """Start thread on successful MQTT connection."""
     global mqtt
-    logger.debug(f"Connected with result code {rc} to {base_topic}")
+    logger.debug(f"Connected with result code {reason_code} to {base_topic}")
     mqtt = MQTT(client)
     mqtt.start()
 
@@ -215,7 +215,14 @@ def initialize():
         logger.info(
             f"Initializing MQTT client with client_id={client_id}, username={username}, host={host}, port={port}"
         )
-        mqtt_client = paho_mqtt.Client(client_id=client_id)
+        callback_api_version = getattr(paho_mqtt, 'CallbackAPIVersion', None)
+        if callback_api_version is not None:
+            mqtt_client = paho_mqtt.Client(
+                callback_api_version=callback_api_version.VERSION2,
+                client_id=client_id,
+            )
+        else:
+            mqtt_client = paho_mqtt.Client(client_id=client_id)
         mqtt_client.username_pw_set(username=username, password=password)
         mqtt_client.on_connect = on_connect
         mqtt_client.will_set(

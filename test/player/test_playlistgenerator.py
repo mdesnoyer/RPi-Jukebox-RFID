@@ -33,3 +33,18 @@ def test_folder_content_cannot_escape_music_library(tmp_path):
     with pytest.raises(LibraryError) as symlink_error:
         collector.get_directory_content('linked')
     assert symlink_error.value.code == 'invalid_path'
+
+
+def test_decode_podcast_core_defaults_to_utf8_when_encoding_is_none(monkeypatch):
+    from types import SimpleNamespace
+    import jukebox.playlistgenerator as pg
+
+    feed = b'<rss><channel><item><enclosure url="https://example.com/ep1.mp3"/></item></channel></rss>'
+    monkeypatch.setattr(
+        pg.requests,
+        'get',
+        lambda url: SimpleNamespace(status_code=200, encoding=None, content=feed),
+    )
+    playlist = []
+    pg.decode_podcast_core('https://example.com/feed.xml', playlist)
+    assert [entry.path for entry in playlist] == ['https://example.com/ep1.mp3']
