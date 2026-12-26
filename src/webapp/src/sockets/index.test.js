@@ -200,4 +200,35 @@ describe('initSockets', () => {
 
     cleanup();
   });
+
+  test('clears stale subscribed topics on reconnect and reconnects immediately on online wake', () => {
+    let state = { unrelated: 'keep' };
+    const setState = updater => {
+      state = updater(state);
+    };
+    const cleanup = initSockets({
+      events: ['core', 'volume'],
+      setState,
+    });
+    const first = FakeWebSocket.instances[0];
+    first.open();
+    first.message({ type: 'event', topic: 'core.alert', data: 'old' });
+    first.message({ type: 'event', topic: 'volume.level', data: 40 });
+    first.close();
+
+    // Even before the backoff timer fires, an 'online' event triggers immediate reconnect.
+    window.dispatchEvent(new Event('online'));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    const second = FakeWebSocket.instances[1];
+    second.open();
+    // Stale subscribed topics are cleared until the server replays still-active ones.
+    expect(state).toEqual({ unrelated: 'keep' });
+    expect(second.sent).toEqual([{
+      type: 'subscribe',
+      topics: ['core', 'volume'],
+    }]);
+
+    cleanup();
+  });
 });

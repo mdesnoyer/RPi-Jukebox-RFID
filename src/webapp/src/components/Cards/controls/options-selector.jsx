@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -24,6 +25,13 @@ const OptionsSelector = ({
   const { t } = useTranslation();
   const { action, command } = getActionAndCommand(actionData);
   const [option] = getArgsValues(actionData);
+  const defaultOption = options[0]?.value;
+
+  useEffect(() => {
+    if (option === undefined && defaultOption !== undefined) {
+      handleActionDataChange(action, command, { option: defaultOption });
+    }
+  }, [action, command, defaultOption, handleActionDataChange, option]);
 
   const onChange = (event, option) => {
     handleActionDataChange(action, command, { option })
@@ -45,7 +53,7 @@ const OptionsSelector = ({
           <RadioGroup
             aria-label={actionType}
             name={`${actionType}_options`}
-            value={option || options[0].value}
+            value={option ?? defaultOption ?? ''}
             onChange={onChange}
           >
             {options.map(({ labelKey, value }) => (
