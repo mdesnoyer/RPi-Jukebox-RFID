@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import secrets
+import subprocess
 import tempfile
 import threading
 import time
@@ -696,20 +697,86 @@ class SpotifyLibrary:
         }
 
 
+SOLOIST_EXPIRED_EXIT_STATUS = '10'
+
+
+def is_soloist_expired(timeout=1.0):
+    """Return True when the user systemd unit for Soloist exited with status 10 (expired build)."""
+    runtime_dir = os.environ.get('XDG_RUNTIME_DIR')
+    if not runtime_dir or not os.path.exists(os.path.join(runtime_dir, 'systemd', 'private')):
+        return False
+    try:
+        result = subprocess.run(
+            [
+                'systemctl', '--user', 'show', 'soloist.service',
+                '-p', 'ActiveState', '-p', 'ExecMainStatus',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    values = {}
+    for line in result.stdout.splitlines():
+        if '=' in line:
+            key, value = line.split('=', 1)
+            values[key.strip()] = value.strip()
+    return (
+        values.get('ActiveState') in ('failed', 'inactive')
+        and values.get('ExecMainStatus') == SOLOIST_EXPIRED_EXIT_STATUS
+    )
+
+
 class SpotifyService:
     """Shared authentication, API, and catalog services."""
 
-    def __init__(self, oauth, api, catalog, library, device_name):
+    RECEIVER_STATUS_TTL_SECONDS = 60
+
+    def __init__(
+            self,
+            oauth,
+            api,
+            catalog,
+            library,
+            device_name,
+            *,
+            receiver_expired_check=is_soloist_expired,
+            clock=time.monotonic):
         self.oauth = oauth
         self.api = api
         self.catalog = catalog
         self.library = library
         self.device_name = device_name
+        self._receiver_expired_check = receiver_expired_check
+        self._clock = clock
+        self._receiver_lock = threading.Lock()
+        self._receiver_expired = False
+        self._receiver_checked_at = None
+
+    def receiver_expired(self, *, refresh=False):
+        now = self._clock()
+        with self._receiver_lock:
+            if (not refresh and self._receiver_checked_at is not None
+                    and now - self._receiver_checked_at < self.RECEIVER_STATUS_TTL_SECONDS):
+                return self._receiver_expired
+        expired = bool(self._receiver_expired_check())
+        checked_at = self._clock()
+        with self._receiver_lock:
+            self._receiver_expired = expired
+            self._receiver_checked_at = checked_at
+            return self._receiver_expired
 
     def status(self):
         status = self.oauth.status()
         status['device_name'] = self.device_name
         status['enabled'] = getattr(self, 'enabled', False)
+        status['receiver_expired'] = (
+            self.receiver_expired() if status['enabled'] else False
+        )
         return status
 
 

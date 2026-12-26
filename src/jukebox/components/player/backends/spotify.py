@@ -261,6 +261,14 @@ class SpotifyPlayer:
             None,
         )
         if matching is None:
+            check_expired = getattr(self.service, 'receiver_expired', None)
+            if callable(check_expired) and check_expired(refresh=True):
+                raise SpotifyError(
+                    'Spotify Soloist has expired (exit status 10). Update it with '
+                    "'installation/components/install_soloist.sh && systemctl --user restart soloist'.",
+                    status=503,
+                    code='soloist_expired',
+                )
             raise SpotifyError(
                 f"Spotify Connect device '{self.device_name}' is not available. "
                 'Start Spotify Soloist and connect to it once from a Spotify app.',

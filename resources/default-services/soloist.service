@@ -9,10 +9,11 @@ ConditionPathExists=%h/.local/share/soloist/credentials/api_key
 [Service]
 Type=exec
 UMask=0077
+# Start at 100% so Spotify matches MPD; PipeWire controls speaker volume via startup_volume/soft_max_volume.
 ExecStart=%h/.local/opt/spotify-soloist/soloist \
     --device-name "%%SPOTIFY_DEVICE_NAME%%" \
     --data-dir %h/.local/share/soloist \
-    --initial-volume 15 --cache-size 1024
+    --initial-volume 100 --cache-size 1024
 Restart=on-failure
 RestartPreventExitStatus=10
 RestartSec=5

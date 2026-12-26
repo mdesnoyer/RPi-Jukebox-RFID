@@ -385,10 +385,11 @@ class LibraryRefreshHandler(JsonErrorHandler):
 
 
 class SpotifyStatusHandler(JsonErrorHandler):
-    def initialize(self, spotify_service):
+    def initialize(self, spotify_service, executor=None):
         self.spotify_service = spotify_service
+        self.executor = executor or self.settings.get('spotify_executor') or self.settings['rpc_executor']
 
-    def get(self):
+    async def get(self):
         if self.spotify_service is None:
             self.write({
                 'enabled': False,
@@ -398,7 +399,11 @@ class SpotifyStatusHandler(JsonErrorHandler):
                 'device_name': None,
             })
             return
-        self.write(self.spotify_service.status())
+        status = await tornado.ioloop.IOLoop.current().run_in_executor(
+            self.executor,
+            self.spotify_service.status,
+        )
+        self.write(status)
 
     def delete(self):
         if self.spotify_service is not None:
@@ -462,7 +467,11 @@ class SpotifyAuthorizationCompletionHandler(StreamingJsonHandler):
         except SpotifyError as error:
             self.finish_service_error(error, default_status=400)
             return
-        self.write(self.spotify_service.status())
+        status = await tornado.ioloop.IOLoop.current().run_in_executor(
+            self.executor,
+            self.spotify_service.status,
+        )
+        self.write(status)
 
 
 @tornado.web.stream_request_body

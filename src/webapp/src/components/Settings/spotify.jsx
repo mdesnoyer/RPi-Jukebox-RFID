@@ -292,6 +292,13 @@ const SettingsSpotify = () => {
             </ToggleButtonGroup>
           </>
         }
+        {status?.receiver_expired &&
+          <Alert severity="warning" sx={{ marginTop: 2 }}>
+            {t('settings.spotify.receiver-expired', {
+              defaultValue: 'The Spotify Soloist receiver build has expired (exit status 10). Update it by running installation/components/install_soloist.sh && systemctl --user restart soloist.',
+            })}
+          </Alert>
+        }
         {error && <Alert severity="error">{error}</Alert>}
       </CardContent>
       <CardActions sx={{ justifyContent: 'flex-end' }}>
