@@ -329,8 +329,10 @@
       "disconnect": "Trennen",
       "refresh": "Spotify-Status aktualisieren",
       "popup-blocked": "Pop-ups müssen für die Spotify-Verbindung erlaubt sein.",
+      "poll-timeout": "Zeitüberschreitung bei der Spotify-Anmeldung. Bitte versuche erneut, dich zu verbinden.",
       "paste": {
         "title": "Spotify-Verbindung abschließen",
+        "reopen": "Weiterleitungsadresse einfügen",
         "intro": "Spotify wurde in einem neuen Fenster geöffnet. Führe dort diese Schritte aus:",
         "step-sign-in": "Melde dich bei Spotify an und wähle Zustimmen.",
         "step-unreachable": "Dein Browser zeigt danach eine Seite, die nicht erreichbar ist. Das ist so gewollt.",

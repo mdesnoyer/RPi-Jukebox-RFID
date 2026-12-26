@@ -125,11 +125,13 @@ def test_broker_uses_prefix_matching_and_per_client_snapshots():
         'type': 'event',
         'topic': 'player.status',
         'data': {'playing': True},
+        'replay': True,
     }]
     assert core.messages == [{
         'type': 'event',
         'topic': 'core.version',
         'data': '3.0',
+        'replay': True,
     }]
 
 
@@ -201,6 +203,7 @@ def test_api_server_thread_lifecycle_and_stable_subscription():
             'type': 'event',
             'topic': 'core.version',
             'data': 'test-version',
+            'replay': True,
         }
         # Browser subscriptions are served from the API's cache, not by subscribing the bus again
         assert len(publish_server.subscriptions) == 1
@@ -559,11 +562,16 @@ class ApiHandlerTest(tornado.testing.AsyncHTTPTestCase):
             'type': 'event',
             'topic': 'player.status',
             'data': {'playing': False},
+            'replay': True,
         }
 
         self.broker.publish([b'player.status', b'{"playing": true}'])
         update = json.loads(await first.read_message())
-        assert update['data'] == {'playing': True}
+        assert update == {
+            'type': 'event',
+            'topic': 'player.status',
+            'data': {'playing': True},
+        }
 
         first.write_message(json.dumps({
             'type': 'unsubscribe',

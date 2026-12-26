@@ -18,6 +18,7 @@ const RECONNECT_MAX_MS = 30000;
 let eventSocket = null;
 let reconnectTimer = null;
 let reconnectDelay = RECONNECT_MIN_MS;
+let hasAttemptedConnection = false;
 const eventListeners = new Set();
 
 const currentTopics = () => (
@@ -41,13 +42,13 @@ const eventSocketUrl = () => {
 };
 
 const dispatchEvent = (message) => {
-  const { type, topic, data, error } = decodePubSubMessage(message);
+  const { type, topic, data, replay, error } = decodePubSubMessage(message);
   if (error) {
     console.error(`[Events]: ${error}`);
     return;
   }
 
-  eventListeners.forEach(({ setState, events }) => {
+  eventListeners.forEach(({ setState, setMeta, events }) => {
     if (!events.some(subscription => topic.startsWith(subscription))) {
       return;
     }
@@ -58,9 +59,19 @@ const dispatchEvent = (message) => {
         delete nextState[topic];
         return nextState;
       });
+      if (setMeta) {
+        setMeta(meta => {
+          const nextMeta = { ...meta };
+          delete nextMeta[topic];
+          return nextMeta;
+        });
+      }
     }
     else {
       setState(state => ({ ...state, [topic]: data }));
+      if (setMeta) {
+        setMeta(meta => ({ ...meta, [topic]: { replay: Boolean(replay) } }));
+      }
     }
   });
 };
@@ -85,6 +96,8 @@ function connectEventSocket() {
   }
 
   const socket = new WebSocket(eventSocketUrl());
+  const isReconnect = hasAttemptedConnection;
+  hasAttemptedConnection = true;
   eventSocket = socket;
 
   socket.onopen = () => {
@@ -93,6 +106,13 @@ function connectEventSocket() {
     }
     reconnectDelay = RECONNECT_MIN_MS;
     sendSubscription('subscribe', Array.from(currentTopics()));
+    if (isReconnect) {
+      eventListeners.forEach(({ onReconnect }) => {
+        if (onReconnect) {
+          onReconnect();
+        }
+      });
+    }
   };
 
   socket.onmessage = ({ data }) => {
@@ -116,9 +136,9 @@ function connectEventSocket() {
   };
 }
 
-const initSockets = ({ setState, events = [] }) => {
+const initSockets = ({ setState, setMeta, onReconnect, events = [] }) => {
   const previousTopics = currentTopics();
-  const listener = { setState, events: [...events] };
+  const listener = { setState, setMeta, onReconnect, events: [...events] };
   eventListeners.add(listener);
   const addedTopics = events.filter(topic => !previousTopics.has(topic));
 
@@ -132,6 +152,8 @@ const initSockets = ({ setState, events = [] }) => {
     sendSubscription('unsubscribe', removedTopics);
 
     if (eventListeners.size === 0) {
+      hasAttemptedConnection = false;
+      reconnectDelay = RECONNECT_MIN_MS;
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;

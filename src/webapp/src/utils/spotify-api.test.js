@@ -46,9 +46,9 @@ test('loads status, starts PKCE authorization, and disconnects', async () => {
   await expect(disconnectSpotify()).resolves.toEqual({});
 
   expect(fetch.mock.calls).toEqual([
-    ['/api/v1/spotify', {}],
-    ['/api/v1/spotify/oauth/start', { method: 'POST' }],
-    ['/api/v1/spotify', { method: 'DELETE' }],
+    ['/api/v1/spotify', expect.objectContaining({ signal: expect.any(AbortSignal) })],
+    ['/api/v1/spotify/oauth/start', expect.objectContaining({ method: 'POST', signal: expect.any(AbortSignal) })],
+    ['/api/v1/spotify', expect.objectContaining({ method: 'DELETE', signal: expect.any(AbortSignal) })],
   ]);
 });
 
@@ -61,11 +61,12 @@ test('completes authorization with a pasted redirect address', async () => {
   });
 
   expect(fetch.mock.calls).toEqual([
-    ['/api/v1/spotify/oauth/complete', {
+    ['/api/v1/spotify/oauth/complete', expect.objectContaining({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ redirect_url: redirectUrl }),
-    }],
+      signal: expect.any(AbortSignal),
+    })],
   ]);
 });
 
@@ -87,31 +88,35 @@ test('loads and updates the curated Spotify library', async () => {
   ]);
 
   expect(fetch.mock.calls).toEqual([
-    ['/api/v1/spotify/library', {}],
-    ['/api/v1/spotify/library', {
+    ['/api/v1/spotify/library', expect.objectContaining({ signal: expect.any(AbortSignal) })],
+    ['/api/v1/spotify/library', expect.objectContaining({
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode: 'curated' }),
-    }],
-    ['/api/v1/spotify/library/items', {
+      signal: expect.any(AbortSignal),
+    })],
+    ['/api/v1/spotify/library/items', expect.objectContaining({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         link: 'https://open.spotify.com/album/1',
       }),
-    }],
-    ['/api/v1/spotify/library/items', {
+      signal: expect.any(AbortSignal),
+    })],
+    ['/api/v1/spotify/library/items', expect.objectContaining({
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uri: 'spotify:album:1' }),
-    }],
-    ['/api/v1/spotify/library/items', {
+      signal: expect.any(AbortSignal),
+    })],
+    ['/api/v1/spotify/library/items', expect.objectContaining({
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         uris: ['spotify:album:1', 'spotify:playlist:2'],
       }),
-    }],
+      signal: expect.any(AbortSignal),
+    })],
   ]);
 });
 
@@ -126,4 +131,34 @@ test('returns structured Spotify API errors', async () => {
     message: 'Configure it.',
     status: 400,
   });
+});
+
+test('aborts timed-out requests and forwards caller abort signals', async () => {
+  vi.useFakeTimers();
+  try {
+    fetch.mockImplementation((_url, { signal }) => (
+      new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        });
+      })
+    ));
+
+    const timedOut = getSpotifyStatus();
+    const expectation = expect(timedOut).rejects.toMatchObject({
+      code: 'request_timeout',
+    });
+    await vi.advanceTimersByTimeAsync(15000);
+    await expectation;
+
+    const external = new AbortController();
+    const cancelled = getSpotifyStatus({ signal: external.signal });
+    external.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+  }
+  finally {
+    vi.useRealTimers();
+  }
 });

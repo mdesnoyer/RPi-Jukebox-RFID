@@ -24,12 +24,13 @@ const decodePubSubMessage = (message) => {
       type,
       topic,
       data = undefined,
+      replay = false,
     } = decoded;
 
     if (!['event', 'revoke'].includes(type) || typeof topic !== 'string') {
       throw new Error('Invalid event message.');
     }
-    return { type, topic, data };
+    return { type, topic, data, replay: Boolean(replay) };
   }
   catch (error) {
     return { error };

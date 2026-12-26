@@ -12,14 +12,77 @@ import PubSubContext from '../../../context/pubsub/context';
 import SetTimerDialog from './set-timer-dialog';
 import request from '../../../utils/request';
 
+const configuredDuration = (snapshot) => {
+  if (typeof snapshot?.total_duration === 'number') {
+    return snapshot.total_duration;
+  }
+  if (typeof snapshot?.wait_seconds === 'number') {
+    return snapshot.wait_seconds;
+  }
+  return null;
+};
+
+const isSameTimerSnapshot = (first, second) => (
+  first?.enabled === second?.enabled &&
+  (first?.running ?? true) === (second?.running ?? true) &&
+  first?.type === second?.type &&
+  first?.wait_seconds === second?.wait_seconds &&
+  first?.total_duration === second?.total_duration &&
+  first?.fadeout_started === second?.fadeout_started &&
+  first?.remaining_seconds === second?.remaining_seconds
+);
+
+const hasSameConfiguredDuration = (first, second) => {
+  const firstDuration = configuredDuration(first);
+  return firstDuration !== null && firstDuration === configuredDuration(second);
+};
+
+const isFresherSameRunRpc = (published, rpc) => (
+  published?.enabled === true &&
+  rpc?.enabled === true &&
+  (published?.running ?? true) === true &&
+  (rpc?.running ?? true) === true &&
+  published?.type === rpc?.type &&
+  published?.wait_seconds === rpc?.wait_seconds &&
+  published?.total_duration === rpc?.total_duration &&
+  (!published?.fadeout_started || Boolean(rpc?.fadeout_started)) &&
+  typeof published?.remaining_seconds === 'number' &&
+  typeof rpc?.remaining_seconds === 'number' &&
+  rpc.remaining_seconds <= published.remaining_seconds
+);
+
+const isReplayCompatible = (replay, status) => (
+  status !== undefined &&
+  (isSameTimerSnapshot(replay, status) || isFresherSameRunRpc(replay, status))
+);
+
 // Custom hook to manage timer state and logic
 const useTimer = (type) => {
   const pluginName = `timer_${type.replace('-', '_')}`;
   const topic = `timers.${pluginName}`;
-  const { state: publisherState = {} } = useContext(PubSubContext);
+  const {
+    state: publisherState = {},
+    eventMeta,
+    connectionVersion = 0,
+  } = useContext(PubSubContext);
   const publishedStatus = publisherState[topic];
+  const publishedReplay = eventMeta?.[topic]?.replay;
   const publisherVersion = useRef(0);
   const hasPublishedState = useRef(false);
+  const lastPublishedStatus = useRef(undefined);
+  const lastPublishedWasLive = useRef(false);
+  const lastSeenPublishedStatus = useRef(undefined);
+  const lastSeenPublishedReplay = useRef(undefined);
+  const lastConnectionVersion = useRef(connectionVersion);
+  const hasProcessedInitial = useRef(false);
+  const latestAppliedStatus = useRef(undefined);
+  const awaitingSnapshot = useRef(publishedStatus === undefined);
+  const rpcSinceLastClear = useRef(false);
+  const rpcInFlight = useRef(false);
+  const rpcRequestedAtVersion = useRef(0);
+  const pendingReplay = useRef(null);
+  const requestSeq = useRef(0);
+  const isMounted = useRef(true);
   const [timerState, setTimerState] = useState({
     error: null,
     enabled: false,
@@ -30,7 +93,15 @@ const useTimer = (type) => {
     revision: 0,
   });
 
+  useEffect(() => {
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+    };
+  }, []);
+
   const applyTimerStatus = useCallback((timerStatus) => {
+    latestAppliedStatus.current = timerStatus;
     setTimerState(prev => ({
       ...prev,
       status: timerStatus,
@@ -42,12 +113,35 @@ const useTimer = (type) => {
     }));
   }, []);
 
-  const fetchTimerStatus = useCallback(async () => {
+  const fetchTimerStatus = useCallback(async function fetchStatus() {
+    const seq = requestSeq.current + 1;
+    requestSeq.current = seq;
     const requestedAtVersion = publisherVersion.current;
-    const { result: timerStatus, error } = await request(
-      `${pluginName}.get_state`,
-    );
+    pendingReplay.current = null;
+    rpcInFlight.current = true;
+    rpcRequestedAtVersion.current = requestedAtVersion;
+    let timerStatus;
+    let error;
+    try {
+      ({ result: timerStatus, error } = await request(
+        `${pluginName}.get_state`,
+      ));
+    }
+    finally {
+      if (requestSeq.current === seq) {
+        rpcInFlight.current = false;
+      }
+    }
+    if (!isMounted.current || requestSeq.current !== seq) {
+      return;
+    }
+    const replayWhileInFlight = pendingReplay.current;
+    pendingReplay.current = null;
     if (error) {
+      if (replayWhileInFlight !== null) {
+        await fetchStatus();
+        return;
+      }
       setTimerState(prev => ({
         ...prev,
         error,
@@ -55,7 +149,23 @@ const useTimer = (type) => {
       }));
       return;
     }
-    if (publisherVersion.current === requestedAtVersion) {
+    const noNewEvent = publisherVersion.current === requestedAtVersion;
+    if (
+      replayWhileInFlight !== null &&
+      noNewEvent &&
+      !isReplayCompatible(replayWhileInFlight, timerStatus)
+    ) {
+      await fetchStatus();
+      return;
+    }
+    const published = lastPublishedStatus.current;
+    const fresherSameRun = (
+      !lastPublishedWasLive.current &&
+      published !== undefined &&
+      isFresherSameRunRpc(published, timerStatus)
+    );
+    if (noNewEvent || fresherSameRun) {
+      rpcSinceLastClear.current = true;
       applyTimerStatus(timerStatus);
     }
   }, [applyTimerStatus, pluginName]);
@@ -85,20 +195,101 @@ const useTimer = (type) => {
     setTimerState(prev => ({ ...prev, waitSeconds: seconds }));
   };
 
+  // Process any cached publisher snapshot before issuing the initial get_state
+  // request. On socket reconnect, refetch via get_state even when the topic was
+  // never cleared, never cached, or batched with its replay message. For explicit
+  // EventBroker replays, keep fresher same-run RPC countdowns and refetch when a
+  // replay disagrees with the latest applied state (e.g. initial get_state beat
+  // ws.onopen), while applying live (replay: false) updates immediately.
+  useEffect(() => {
+    const isInitial = !hasProcessedInitial.current;
+    const reconnected = connectionVersion !== lastConnectionVersion.current;
+    const statusChanged = (
+      isInitial ||
+      publishedStatus !== lastSeenPublishedStatus.current ||
+      publishedReplay !== lastSeenPublishedReplay.current
+    );
+    hasProcessedInitial.current = true;
+    lastConnectionVersion.current = connectionVersion;
+    lastSeenPublishedStatus.current = publishedStatus;
+    lastSeenPublishedReplay.current = publishedReplay;
+
+    let shouldFetch = reconnected;
+    if (reconnected) {
+      awaitingSnapshot.current = true;
+      rpcSinceLastClear.current = false;
+      lastPublishedWasLive.current = false;
+      pendingReplay.current = null;
+    }
+
+    if (statusChanged) {
+      if (publishedStatus === undefined) {
+        if (hasPublishedState.current) {
+          awaitingSnapshot.current = true;
+          rpcSinceLastClear.current = false;
+          pendingReplay.current = null;
+          shouldFetch = true;
+        }
+      }
+      else {
+        const isExplicitReplay = publishedReplay === true;
+        const isExplicitLive = publishedReplay === false;
+        const wasAwaitingSnapshot = awaitingSnapshot.current;
+        const previousPublished = lastPublishedStatus.current;
+
+        awaitingSnapshot.current = false;
+        hasPublishedState.current = true;
+
+        if (isExplicitReplay) {
+          const freshRpcInFlight = (
+            rpcInFlight.current &&
+            rpcRequestedAtVersion.current === publisherVersion.current
+          );
+          if (!shouldFetch) {
+            if (freshRpcInFlight) {
+              pendingReplay.current = publishedStatus;
+            }
+            else if (!isInitial && !isReplayCompatible(publishedStatus, latestAppliedStatus.current)) {
+              shouldFetch = true;
+            }
+          }
+        }
+        else {
+          lastPublishedStatus.current = publishedStatus;
+          lastPublishedWasLive.current = isExplicitLive;
+          const isDuplicateReconnectReplay = (
+            !isExplicitLive &&
+            wasAwaitingSnapshot &&
+            latestAppliedStatus.current !== undefined &&
+            isSameTimerSnapshot(publishedStatus, previousPublished) &&
+            isFresherSameRunRpc(publishedStatus, latestAppliedStatus.current)
+          );
+          const isStaleInitialOrReconnectReplay = (
+            !isExplicitLive &&
+            wasAwaitingSnapshot &&
+            rpcSinceLastClear.current &&
+            latestAppliedStatus.current !== undefined &&
+            isFresherSameRunRpc(publishedStatus, latestAppliedStatus.current) &&
+            hasSameConfiguredDuration(publishedStatus, latestAppliedStatus.current)
+          );
+          if (!isDuplicateReconnectReplay && !isStaleInitialOrReconnectReplay) {
+            publisherVersion.current += 1;
+            rpcSinceLastClear.current = false;
+            pendingReplay.current = null;
+            applyTimerStatus(publishedStatus);
+          }
+        }
+      }
+    }
+
+    if (shouldFetch) {
+      fetchTimerStatus();
+    }
+  }, [applyTimerStatus, connectionVersion, fetchTimerStatus, publishedReplay, publishedStatus]);
+
   useEffect(() => {
     fetchTimerStatus();
   }, [fetchTimerStatus]);
-
-  useEffect(() => {
-    if (publishedStatus !== undefined) {
-      hasPublishedState.current = true;
-      publisherVersion.current += 1;
-      applyTimerStatus(publishedStatus);
-    }
-    else if (hasPublishedState.current) {
-      fetchTimerStatus();
-    }
-  }, [applyTimerStatus, fetchTimerStatus, publishedStatus]);
 
   return {
     ...timerState,
