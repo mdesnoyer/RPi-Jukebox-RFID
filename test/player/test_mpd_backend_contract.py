@@ -120,3 +120,48 @@ def test_inactive_backend_does_not_publish_status(monkeypatch):
         'playerstatus',
         {'state': 'stop', 'provider': 'mpd'},
     )
+
+
+def test_mpd_status_poll_ignores_none_responses(monkeypatch):
+    publisher = Mock()
+    monkeypatch.setattr(publishing, 'get_publisher', Mock(return_value=publisher))
+    backend = mpd_backend()
+    backend.mpd_status = {'state': 'stop'}
+    backend.mpd_client = SimpleNamespace(
+        status=sentinel.status,
+        currentsong=sentinel.current_song,
+    )
+    backend.mpd_retry_with_mutex = Mock(side_effect=[None, None, {'state': 'stop'}, None])
+    backend.current_folder_status = {}
+    backend.music_player_status = {'player_status': {}}
+    backend._active = True
+
+    backend._mpd_status_poll()
+    publisher.send.assert_not_called()
+
+    backend._mpd_status_poll()
+    publisher.send.assert_called_once_with('playerstatus', {'state': 'stop', 'provider': 'mpd'})
+
+
+def test_get_single_coverart_rejects_paths_outside_music_library(tmp_path, monkeypatch):
+    import components.player
+    from jukebox.library import LibraryError
+
+    library = tmp_path / 'music'
+    library.mkdir()
+    outside = tmp_path / 'secret.txt'
+    outside.write_text('secret')
+    monkeypatch.setattr(components.player, 'get_music_library_path', lambda: str(library))
+
+    backend = mpd_backend()
+    backend.coverart_cache_manager = Mock()
+
+    for bad_path in (str(outside), '../secret.txt', '/etc/passwd'):
+        with pytest.raises(LibraryError):
+            backend.get_single_coverart(bad_path)
+    backend.coverart_cache_manager.get_cache_filename.assert_not_called()
+
+    song = library / 'track.mp3'
+    song.write_bytes(b'mp3')
+    backend.coverart_cache_manager.get_cache_filename.return_value = 'cached.jpg'
+    assert backend.get_single_coverart('track.mp3') == 'cached.jpg'
