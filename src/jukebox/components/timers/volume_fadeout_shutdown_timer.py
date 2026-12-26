@@ -36,6 +36,7 @@ class VolumeFadeoutAndShutdown:
             *,
             clock=monotonic,
             get_volume=None,
+            get_mute=None,
             set_volume=None,
             shutdown_action=None):
         self.name = name
@@ -51,6 +52,12 @@ class VolumeFadeoutAndShutdown:
             if get_volume is not None
             else lambda: plugin.call('volume', 'ctrl', 'get_volume')
         )
+        if get_mute is not None:
+            self._get_mute = get_mute
+        elif get_volume is None:
+            self._get_mute = lambda: plugin.call('volume', 'ctrl', 'get_mute')
+        else:
+            self._get_mute = lambda: False
         self._set_volume = (
             set_volume
             if set_volume is not None
@@ -115,15 +122,15 @@ class VolumeFadeoutAndShutdown:
         )
 
     def _schedule(self, deadline, generation):
-        delay = max(0, deadline - self._clock())
-        self._timer.start(delay, restart=True)
-        worker = self._timer.timer_thread
+        # Record the worker generation before releasing self._lock so a worker
+        # that fires immediately (e.g. delay == 0) cannot miss its entry.
         with self._lock:
-            current = self._is_current_locked(generation)
-            if current:
-                self._worker_generations[worker] = generation
-        if not current:
-            self._timer.cancel_generation(worker)
+            if not self._is_current_locked(generation):
+                return
+            delay = max(0, deadline - self._clock())
+            self._timer.start(delay, restart=True)
+            worker = self._timer.timer_thread
+            self._worker_generations[worker] = generation
 
     def _remaining_seconds_locked(self):
         if not self._enabled or self._final_deadline is None:
@@ -214,6 +221,12 @@ class VolumeFadeoutAndShutdown:
             int(self.current_volume * remaining_steps / (self.FADE_STEPS - 1)),
         )
 
+    def _should_apply_volume(self, target_volume):
+        if bool(self._get_mute()):
+            return False
+        current = max(0, float(self._get_volume()))
+        return current >= target_volume
+
     def _fade_step(self, generation):
         with self._lock:
             if not self._is_current_locked(generation):
@@ -222,7 +235,8 @@ class VolumeFadeoutAndShutdown:
 
         error_message = None
         try:
-            self._set_volume(target_volume)
+            if self._should_apply_volume(target_volume):
+                self._set_volume(target_volume)
         except Exception as error:
             logger.exception(
                 'Unable to set fadeout volume to %s; continuing',
