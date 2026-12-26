@@ -122,6 +122,11 @@ class AudioMonitor(threading.Thread):
         super().__init__(name='AudioMon')
         self.daemon = True
         self._keep_running = True
+        self._exited = False
+        self._stop_event = threading.Event()
+        self._disconnected = threading.Event()
+        self._reconnect_delay = 0.5
+        self._wait_timeout = 5.0
         self.listen_done = threading.Event()
         self.action_done = threading.Event()
         self.last_event: List[pulsectl.PulseEventInfo] = []
@@ -153,13 +158,32 @@ class AudioMonitor(threading.Thread):
         """Toggle Doc 2"""
         self._toggle_on_connect = state
 
+    def _wait_for_listen_pause(self) -> bool:
+        deadline = time.monotonic() + self._wait_timeout
+        while not self.listen_done.is_set() and self.is_alive() and not self._exited:
+            try:
+                self._audio_server.event_listen_stop()
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
     def __enter__(self):
         _lock_module.acquire()
-        while not self.listen_done.is_set():
-            self._audio_server.event_listen_stop()
-            time.sleep(0.01)
-        self.listen_done.clear()
-        return self._audio_server
+        try:
+            if not self._wait_for_listen_pause():
+                raise pulsectl.PulseError('Timed out waiting for audio monitor loop to pause')
+            if self._disconnected.is_set():
+                raise pulsectl.PulseDisconnected('Audio server disconnected')
+            if self._exited or not self.is_alive():
+                raise pulsectl.PulseError('Audio monitor thread is not running')
+            self.listen_done.clear()
+            return self._audio_server
+        except BaseException:
+            _lock_module.release()
+            raise
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.action_done.set()
@@ -171,10 +195,10 @@ class AudioMonitor(threading.Thread):
         _lock_module.acquire()
         try:
             self._keep_running = False
-            while not self.listen_done.is_set():
-                self._audio_server.event_listen_stop()
-                time.sleep(0.01)
-            self.listen_done.clear()
+            self._stop_event.set()
+            self._wait_for_listen_pause()
+            if not self._disconnected.is_set() and not self._exited:
+                self.listen_done.clear()
             self.action_done.set()
         finally:
             _lock_module.release()
@@ -188,6 +212,26 @@ class AudioMonitor(threading.Thread):
         # This causes self._audio_server.event_listen to exit (w/o an exception!)
         raise pulsectl.PulseLoopStop
 
+    @staticmethod
+    def _is_bluetooth_proplist(proplist) -> bool:
+        # `device.api == 'bluez5'` and `device.bus == 'bluetooth'` are stable
+        # across PulseAudio and PipeWire (via pipewire-pulse). Older code keyed off
+        # `card_info.driver == 'module-bluez5-device.c'` which only matches PulseAudio.
+        return (
+            proplist.get('device.api') == 'bluez5'
+            or proplist.get('device.bus') == 'bluetooth'
+        )
+
+    def _handle_new_sink(self, sink_index: int) -> None:
+        if not self._toggle_on_connect:
+            return
+        for sink_info in self._audio_server.sink_list():
+            if sink_info.index == sink_index:
+                if (self._is_bluetooth_proplist(sink_info.proplist)
+                        and self._audio_server.server_info().default_sink_name != sink_info.name):
+                    volume_control._set_output(self._audio_server, 1)
+                return
+
     def _handle_event(self):
         # Event handling must happen outside the audio-server event loop.
         # Everything in here is within context already, meaning we MUST use the
@@ -199,14 +243,8 @@ class AudioMonitor(threading.Thread):
             # Find the newly connected card
             for card_info in self._audio_server.card_list():
                 if card_info.index == current_event.index:
-                    # `device.api == 'bluez5'` and `device.bus == 'bluetooth'` are stable
-                    # across PulseAudio and PipeWire (via pipewire-pulse). Older code keyed off
-                    # `card_info.driver == 'module-bluez5-device.c'` which only matches PulseAudio.
                     proplist = card_info.proplist
-                    is_bluetooth = (
-                        proplist.get('device.api') == 'bluez5'
-                        or proplist.get('device.bus') == 'bluetooth'
-                    )
+                    is_bluetooth = self._is_bluetooth_proplist(proplist)
                     if is_bluetooth:
                         device_name = proplist.get('device.description', 'Unknown')
                     else:
@@ -243,40 +281,110 @@ class AudioMonitor(threading.Thread):
             # When relying on the server's default fallback, remember to publish the new output
             # alias, name = volume_control._publish_outputs(self._audio_server)
             volume_control._publish_volume(self._audio_server)
+        elif current_event.facility == 'sink' and current_event.t == 'new':
+            self._handle_new_sink(current_event.index)
         if current_event.facility == 'sink' and current_event.t == 'change':
             volume_control._publish_volume(self._audio_server)
 
-    def run(self) -> None:
-        """Starts the audio monitor thread"""
-        logger.info('Start Audio Monitor Thread')
+    def _configure_events(self) -> None:
         # <Enum event-mask [all autoload card client module null sample_cache
         #                    server sink sink_input source source_output]>
         self._audio_server.event_mask_set('card', 'sink')
         self._audio_server.event_callback_set(self._get_event)
 
+    def _close_server(self, server) -> None:
+        try:
+            server.close()
+        except Exception:
+            pass
+
+    def _reconnect(self) -> bool:
+        self._disconnected.set()
+        self.listen_done.set()
         while self._keep_running:
-            self._audio_server.event_listen(timeout=None)
-            if not self.last_event:
-                # Event loop has been stopped with event_loop_stop
-                # Need to temporarily disable callbacks: otherwise we sporadically get events in the
-                # MainThread even though event_listening is stopped. Why?
-                self._audio_server.event_callback_set(None)
-                self.listen_done.set()
-                if logger_event.isEnabledFor(logging.DEBUG):
-                    logger_event.debug('Waiting for action done command')
-                # Gives control to action execution request
-                self.action_done.wait()
+            if self._stop_event.wait(self._reconnect_delay):
+                return False
+            try:
+                new_pulse = pulsectl.Pulse('jukebox-client')
+            except Exception as e:
+                logger.debug(f'Waiting to reconnect to audio server: {e.__class__.__name__}: {e}')
+                continue
+            with _lock_module:
+                if not self._keep_running:
+                    self._close_server(new_pulse)
+                    return False
+                old_pulse = self._audio_server
+                self._audio_server = new_pulse
+                try:
+                    self._configure_events()
+                except Exception as e:
+                    logger.warning(f'Failed to configure reconnected audio server: {e.__class__.__name__}: {e}')
+                    self._close_server(new_pulse)
+                    self._audio_server = old_pulse
+                    continue
+                self._close_server(old_pulse)
+                self.last_event.clear()
                 self.action_done.clear()
-                self._audio_server.event_callback_set(self._get_event)
-            else:
-                while self.last_event:
-                    try:
-                        self._handle_event()
-                    except Exception as e:
-                        logger.error(f'Exception in handling event callback: {e.__class__.__name__}: {e}')
-                    finally:
-                        self.last_event.__delitem__(0)
-        logger.info('Exit Audio Monitor Thread')
+                self.listen_done.clear()
+                self._disconnected.clear()
+                logger.info('Reconnected to audio server')
+                return True
+        return False
+
+    def _drain_events(self) -> None:
+        while self.last_event:
+            try:
+                self._handle_event()
+            except Exception as e:
+                logger.error(f'Exception in handling event callback: {e.__class__.__name__}: {e}')
+            finally:
+                self.last_event.__delitem__(0)
+
+    def _wait_for_action(self) -> None:
+        # Event loop has been stopped with event_loop_stop.
+        # Need to temporarily disable callbacks: otherwise we sporadically get events in the
+        # MainThread even though event_listening is stopped.
+        try:
+            self._audio_server.event_callback_set(None)
+        except Exception:
+            pass
+        self.listen_done.set()
+        if logger_event.isEnabledFor(logging.DEBUG):
+            logger_event.debug('Waiting for action done command')
+        self.action_done.wait()
+        self.action_done.clear()
+
+    def run(self) -> None:
+        """Starts the audio monitor thread"""
+        logger.info('Start Audio Monitor Thread')
+        events_configured = False
+        try:
+            while self._keep_running:
+                try:
+                    if not events_configured:
+                        self._configure_events()
+                        events_configured = True
+                    else:
+                        self._audio_server.event_callback_set(self._get_event)
+                    self._audio_server.event_listen(timeout=None)
+                except Exception as e:
+                    if not self._keep_running:
+                        break
+                    logger.warning(f'Audio server connection lost: {e.__class__.__name__}: {e}')
+                    if not self._reconnect():
+                        break
+                    events_configured = True
+                    continue
+                if not self.last_event:
+                    self._wait_for_action()
+                else:
+                    self._drain_events()
+        except Exception as e:
+            logger.error(f'Audio Monitor Thread exiting after error: {e.__class__.__name__}: {e}')
+        finally:
+            self._exited = True
+            self.listen_done.set()
+            logger.info('Exit Audio Monitor Thread')
 
 
 class VolumeControl:
@@ -577,14 +685,60 @@ volume_control: VolumeControl
 audio_monitor: AudioMonitor
 
 
-def parse_config() -> List[AudioSinkClass]:
-    global audio_monitor
+def _is_dummy_sink(sink_name: Optional[str]) -> bool:
+    return not sink_name or sink_name == 'auto_null'
 
-    # We get the current default sink, in case of corrupt configuration
-    with audio_monitor as pulse_inst:
-        default_sink_name = pulse_inst.server_info().default_sink_name
-        default_sink = pulse_inst.get_sink_by_name(default_sink_name)
-        all_sinks = [x.name for x in pulse_inst.sink_list()]
+
+def _discover_sinks(configured_primary: Optional[str], retries: int, retry_delay: float):
+    default_sink_name = None
+    all_sinks: List[str] = []
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            with audio_monitor as pulse_inst:
+                default_sink_name = pulse_inst.server_info().default_sink_name
+                all_sinks = [x.name for x in pulse_inst.sink_list()]
+        except (pulsectl.PulseError, pulsectl.PulseDisconnected, OSError) as e:
+            if attempt + 1 >= attempts:
+                logger.warning(
+                    f"Audio server unavailable while discovering sinks after {attempts} attempt(s): "
+                    f"{e.__class__.__name__}: {e}"
+                )
+                break
+            logger.debug(
+                f"Retrying audio sink discovery after disconnect (attempt {attempt + 1}/{attempts}): {e}"
+            )
+            time.sleep(retry_delay)
+            continue
+        ready = (
+            configured_primary in all_sinks
+            if configured_primary is not None
+            else any(not _is_dummy_sink(name) for name in all_sinks)
+        )
+        if ready or attempt + 1 >= attempts:
+            break
+        logger.debug(
+            f"Waiting for audio sinks (attempt {attempt + 1}/{attempts}); available: {all_sinks}"
+        )
+        time.sleep(retry_delay)
+    return default_sink_name, all_sinks
+
+
+def _pick_primary_sink(default_sink_name: Optional[str], all_sinks: List[str]) -> Optional[str]:
+    if default_sink_name in all_sinks and not _is_dummy_sink(default_sink_name):
+        return default_sink_name
+    for name in all_sinks:
+        if not _is_dummy_sink(name):
+            return name
+    return default_sink_name
+
+
+def parse_config(retries: int = 10, retry_delay: float = 0.5) -> List[AudioSinkClass]:
+    with cfg:
+        configured_primary = cfg.getn('pulse', 'outputs', 'primary', 'pulse_sink_name', default=None)
+
+    # Retry briefly during boot while PipeWire/PulseAudio enumerates real sinks.
+    default_sink_name, all_sinks = _discover_sinks(configured_primary, retries, retry_delay)
     sink_list = []
 
     with cfg:
@@ -593,17 +747,20 @@ def parse_config() -> List[AudioSinkClass]:
         volume_limit = cfg.setndefault('pulse', 'outputs', key, 'volume_limit', value=100)
         pulse_sink_name = cfg.getn('pulse', 'outputs', key, 'pulse_sink_name', default=None)
         if pulse_sink_name is None:
-            pulse_sink_name = default_sink_name
-            logger.warning("The primary audio output configuration is incomplete. "
-                           f"Creating an entry from the current default sink '{default_sink}'")
-            cfg.setn('pulse', 'outputs', key, 'pulse_sink_name', value=pulse_sink_name)
+            pulse_sink_name = _pick_primary_sink(default_sink_name, all_sinks)
+            if pulse_sink_name in all_sinks and not _is_dummy_sink(pulse_sink_name):
+                logger.warning("The primary audio output configuration is incomplete. "
+                               f"Creating an entry from the detected sink '{pulse_sink_name}'")
+                cfg.setn('pulse', 'outputs', key, 'pulse_sink_name', value=pulse_sink_name)
+            else:
+                logger.warning(
+                    f"No real audio sink detected yet (default='{default_sink_name}', available={all_sinks}); "
+                    "not saving dummy sink as primary output"
+                )
         if pulse_sink_name not in all_sinks:
-            # No need to change sink here, set_output later falls back to default_sink
-            # We just reset volume scaling to unsuspecting 100 %
-            volume_limit = 100
             logger.error(f"Configured sink '{pulse_sink_name}' not available sinks '{all_sinks}!\n"
-                         f"Using default sink '{default_sink_name}' as fallback\n"
-                         f"Things like audio sink toggle and volume limit will not work as expected!\n"
+                         f"Using default sink '{default_sink_name}' as fallback while keeping volume_limit={volume_limit}!\n"
+                         f"Things like audio sink toggle may not work as expected!\n"
                          f"Please run audio config tool: ./installation/components/setup_configure_audio.sh")
 
         sink_list.append(AudioSinkClass(alias, pulse_sink_name, volume_limit))
@@ -620,15 +777,29 @@ def parse_config() -> List[AudioSinkClass]:
     return sink_list
 
 
+def _create_audio_monitor(retries: int = 20, retry_delay: float = 0.5) -> AudioMonitor:
+    for attempt in range(max(1, retries)):
+        try:
+            return AudioMonitor()
+        except (pulsectl.PulseError, pulsectl.PulseDisconnected, OSError) as e:
+            if attempt + 1 >= max(1, retries):
+                raise
+            logger.debug(f"Waiting for audio server (attempt {attempt + 1}/{retries}): {e}")
+            time.sleep(retry_delay)
+
+
 @plugin.initialize
 def initialize():
     global volume_control
     global audio_monitor
-    audio_monitor = AudioMonitor()
+    audio_monitor = _create_audio_monitor()
     audio_monitor.toggle_on_connect = cfg.setndefault('pulse', 'toggle_on_connect', value=True)
     audio_monitor.start()
-
-    volume_control = VolumeControl(parse_config())
+    try:
+        volume_control = VolumeControl(parse_config())
+    except Exception:
+        audio_monitor.stop()
+        raise
 
 
 @plugin.finalize
@@ -641,17 +812,22 @@ def finalize():
     # Still, set output and startup volume close to each other to minimize the
     # bluetooth connection window in between.
     global volume_control
-    volume_control.set_output(0)
-    startup_volume = cfg.getn('pulse', 'startup_volume', default=None)
-    if startup_volume is not None:
-        volume_control.set_volume(startup_volume)
-    else:
-        volume_control.publish_volume()
+    try:
+        volume_control.set_output(0)
+        startup_volume = cfg.getn('pulse', 'startup_volume', default=None)
+        if startup_volume is not None:
+            volume_control.set_volume(startup_volume)
+        else:
+            volume_control.publish_volume()
+    except (pulsectl.PulseError, pulsectl.PulseDisconnected, OSError) as e:
+        logger.warning(f"Audio server unavailable during startup volume setup: {e.__class__.__name__}: {e}")
     plugin.register(volume_control, package="volume", name="ctrl", replace=True)
 
 
 @plugin.atexit
 def atexit(**ignored_kwargs):
     global audio_monitor
-    audio_monitor.stop()
-    return audio_monitor
+    monitor = globals().get('audio_monitor')
+    if monitor is not None:
+        monitor.stop()
+    return monitor
