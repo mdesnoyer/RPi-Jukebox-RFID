@@ -41,6 +41,8 @@ class SpotifyPlayer:
         self._poll_seq = 0
         self._applied_seq = 0
         self._published_seq = 0
+        self._state_epoch = 0
+        self._reset_epoch = 0
         self._status_timer = multitimer.GenericEndlessTimerClass(
             'spotify.timer_status',
             poll_interval,
@@ -54,28 +56,48 @@ class SpotifyPlayer:
             was_active = self._active
             self._active = active
             if active:
+                if not was_active:
+                    self._state_epoch += 1
                 self._last_activity = self._clock()
                 self._sleeping = False
                 should_trigger = not was_active and self._status.get('state') != 'play'
-        if active:
-            self._publish_status()
-            if should_trigger:
-                trigger = getattr(self._status_timer, 'trigger', None)
-                if callable(trigger):
-                    trigger()
+                self._publish_status_locked()
+        if should_trigger:
+            trigger = getattr(self._status_timer, 'trigger', None)
+            if callable(trigger):
+                trigger()
 
     def get_player_type_and_version(self):
         return 'Spotify Web API with Spotify Soloist'
 
+    def _current_reset_epoch(self):
+        with self._lock:
+            return self._reset_epoch
+
+    def _raise_if_reset_locked(self, reset_epoch):
+        if self._reset_epoch != reset_epoch:
+            raise SpotifyError(
+                'Spotify state was reset while the request was in progress.',
+                status=409,
+                code='spotify_state_reset',
+            )
+
+    def _resolve_reset_epoch_locked(self, reset_epoch):
+        if reset_epoch is None:
+            return self._reset_epoch
+        self._raise_if_reset_locked(reset_epoch)
+        return reset_epoch
+
     def play(self, pos=None):
         if pos is not None:
             raise NotImplementedError('Spotify does not support playback by queue position.')
-        self._start_playback()
-        self._poll_status()
+        reset_epoch = self._start_playback()
+        self._poll_status(expected_reset_epoch=reset_epoch, raise_on_reset=True)
 
     def stop(self):
         with self._lock:
             device_id = self._device_id
+            epoch = self._state_epoch
         if self.service.oauth.connected and device_id:
             try:
                 self.api.put('/me/player/pause', params={'device_id': device_id})
@@ -87,32 +109,62 @@ class SpotifyPlayer:
                 elif error.status != 403:
                     logger.warning('Could not pause Spotify during stop: %s', error)
         with self._lock:
+            if self._state_epoch != epoch:
+                return
             self._poll_seq += 1
             self._applied_seq = self._poll_seq
             self._status = self._empty_status()
-        self._publish_status()
+            self._publish_status_locked()
+
+    def reset_state(self):
+        """Clear cached device and playback state (for example on disconnect)."""
+        with self._lock:
+            self._state_epoch += 1
+            self._reset_epoch += 1
+            self._poll_seq += 1
+            self._applied_seq = self._poll_seq
+            self._device_id = None
+            self._last_playback_body = None
+            self._status = self._empty_status()
+            self._publish_status_locked()
 
     def pause(self, state=1):
         if int(state):
-            self.api.put('/me/player/pause', params=self._require_device_params())
+            reset_epoch = self._current_reset_epoch()
+            self.api.put(
+                '/me/player/pause',
+                params=self._require_device_params(reset_epoch=reset_epoch),
+            )
+            self._poll_status(expected_reset_epoch=reset_epoch)
         else:
             self.play()
-        self._poll_status()
 
     def prev(self):
-        self.api.post('/me/player/previous', params=self._require_device_params())
-        self._poll_status()
+        reset_epoch = self._current_reset_epoch()
+        self.api.post(
+            '/me/player/previous',
+            params=self._require_device_params(reset_epoch=reset_epoch),
+        )
+        self._poll_status(expected_reset_epoch=reset_epoch)
 
     def next(self):
-        self.api.post('/me/player/next', params=self._require_device_params())
-        self._poll_status()
+        reset_epoch = self._current_reset_epoch()
+        self.api.post(
+            '/me/player/next',
+            params=self._require_device_params(reset_epoch=reset_epoch),
+        )
+        self._poll_status(expected_reset_epoch=reset_epoch)
 
     def seek(self, new_time):
+        reset_epoch = self._current_reset_epoch()
         self.api.put(
             '/me/player/seek',
-            params={**self._require_device_params(), 'position_ms': int(float(new_time) * 1000)},
+            params={
+                **self._require_device_params(reset_epoch=reset_epoch),
+                'position_ms': int(float(new_time) * 1000),
+            },
         )
-        self._poll_status()
+        self._poll_status(expected_reset_epoch=reset_epoch)
 
     def rewind(self):
         return self.seek(0)
@@ -128,11 +180,12 @@ class SpotifyPlayer:
         with self._lock:
             state = self._status.get('state')
             last_body = self._last_playback_body
+            reset_epoch = self._reset_epoch
         if state == 'play':
             return self.pause(1)
         if state == 'stop' and last_body is not None:
-            self._start_playback(last_body)
-            self._poll_status()
+            reset_epoch = self._start_playback(last_body, reset_epoch=reset_epoch)
+            self._poll_status(expected_reset_epoch=reset_epoch, raise_on_reset=True)
             return None
         return self.play()
 
@@ -140,18 +193,23 @@ class SpotifyPlayer:
         with self._lock:
             state = self._status.get('state')
             last_body = self._last_playback_body
+            reset_epoch = self._reset_epoch
         if state == 'stop':
-            self._start_playback(last_body)
-            self._poll_status()
+            reset_epoch = self._start_playback(last_body, reset_epoch=reset_epoch)
+            self._poll_status(expected_reset_epoch=reset_epoch, raise_on_reset=True)
 
     def shuffle(self, option='toggle'):
         current = self._status.get('random') == '1'
         enabled = not current if option == 'toggle' else option == 'enable'
+        reset_epoch = self._current_reset_epoch()
         self.api.put(
             '/me/player/shuffle',
-            params={**self._require_device_params(), 'state': str(enabled).lower()},
+            params={
+                **self._require_device_params(reset_epoch=reset_epoch),
+                'state': str(enabled).lower(),
+            },
         )
-        self._poll_status()
+        self._poll_status(expected_reset_epoch=reset_epoch)
 
     def repeat(self, option='toggle'):
         current = self._status.get('repeat') == '1'
@@ -169,18 +227,22 @@ class SpotifyPlayer:
             state = 'off' if single else 'track'
         else:
             state = 'off'
+        reset_epoch = self._current_reset_epoch()
         self.api.put(
             '/me/player/repeat',
-            params={**self._require_device_params(), 'state': state},
+            params={
+                **self._require_device_params(reset_epoch=reset_epoch),
+                'state': state,
+            },
         )
-        self._poll_status()
+        self._poll_status(expected_reset_epoch=reset_epoch)
 
     def get_current_song(self, param):
         return self._status.get(param) if param else self._status
 
     def play_single(self, song_url):
-        self._start_playback({'uris': [song_url]})
-        self._poll_status()
+        reset_epoch = self._start_playback({'uris': [song_url]})
+        self._poll_status(expected_reset_epoch=reset_epoch, raise_on_reset=True)
 
     def play_album(self, albumartist, album, content_uri=None):
         if not content_uri:
@@ -188,6 +250,7 @@ class SpotifyPlayer:
                 'Spotify album and playlist cards require a content_uri.',
                 code='missing_spotify_uri',
             )
+        reset_epoch = self._current_reset_epoch()
         if content_uri == SpotifyCatalog.SAVED_TRACKS_URI:
             track_uris = self.catalog.saved_track_uris()
             if not track_uris:
@@ -197,8 +260,8 @@ class SpotifyPlayer:
             body = {'uris': [content_uri]}
         else:
             body = {'context_uri': content_uri}
-        self._start_playback(body)
-        self._poll_status()
+        reset_epoch = self._start_playback(body, reset_epoch=reset_epoch)
+        self._poll_status(expected_reset_epoch=reset_epoch, raise_on_reset=True)
 
     def get_single_coverart(self, song_url):
         return self.catalog.get_song(song_url).get('cover_url')
@@ -262,12 +325,24 @@ class SpotifyPlayer:
     def get_song_by_url(self, song_url):
         return [self.catalog.get_song(song_url)]
 
-    def exit(self):
-        self._status_timer.close()
-        return self._status_timer.timer_thread
+    def exit(self, timeout=0.2):
+        self._status_timer.close(timeout=timeout)
+        worker = self._status_timer.timer_thread
+        if worker is not None and callable(getattr(worker, 'is_alive', None)) and worker.is_alive():
+            logger.warning(
+                "Spotify status timer did not finish within %.2f s during exit; continuing",
+                timeout,
+            )
+            return None
+        return worker
 
-    def _start_playback(self, body=None):
-        device_id, transferred = self._ensure_device()
+    def _start_playback(self, body=None, *, reset_epoch=None):
+        with self._lock:
+            reset_epoch = self._resolve_reset_epoch_locked(reset_epoch)
+            self._state_epoch += 1
+        device_id, transferred = self._ensure_device(reset_epoch=reset_epoch)
+        with self._lock:
+            self._raise_if_reset_locked(reset_epoch)
         try:
             self.api.put(
                 '/me/player/play',
@@ -275,6 +350,8 @@ class SpotifyPlayer:
                 json_body=body,
             )
         except SpotifyError as error:
+            with self._lock:
+                self._raise_if_reset_locked(reset_epoch)
             is_transfer_race = (
                 transferred
                 and error.status == 403
@@ -287,17 +364,25 @@ class SpotifyPlayer:
                 self.device_name,
             )
             time.sleep(TRANSFER_RETRY_DELAY)
+            with self._lock:
+                self._raise_if_reset_locked(reset_epoch)
             self.api.put(
                 '/me/player/play',
                 params={'device_id': device_id},
                 json_body=body,
             )
-        if body is not None:
-            with self._lock:
+        with self._lock:
+            self._raise_if_reset_locked(reset_epoch)
+            if body is not None:
                 self._last_playback_body = body
+        return reset_epoch
 
-    def _ensure_device(self, *, transfer=True):
+    def _ensure_device(self, *, transfer=True, reset_epoch=None):
+        with self._lock:
+            reset_epoch = self._resolve_reset_epoch_locked(reset_epoch)
         payload = self.api.get('/me/player/devices') or {}
+        with self._lock:
+            self._raise_if_reset_locked(reset_epoch)
         devices = payload.get('devices') or []
         matching = next(
             (device for device in devices if device.get('name') == self.device_name),
@@ -309,26 +394,30 @@ class SpotifyPlayer:
                 'Start Spotify Soloist and connect to it once from a Spotify app.',
                 code='spotify_device_unavailable',
             )
+        device_id = matching['id']
         with self._lock:
-            self._device_id = matching['id']
-            device_id = self._device_id
+            self._raise_if_reset_locked(reset_epoch)
+            self._device_id = device_id
         transferred = transfer and not matching.get('is_active')
         if transferred:
             self.api.put(
                 '/me/player',
                 json_body={'device_ids': [device_id], 'play': False},
             )
+            with self._lock:
+                self._raise_if_reset_locked(reset_epoch)
         return device_id, transferred
 
     def _device_params(self):
         with self._lock:
             return {'device_id': self._device_id} if self._device_id else {}
 
-    def _require_device_params(self):
-        params = self._device_params()
-        if params:
-            return params
-        device_id, _ = self._ensure_device(transfer=False)
+    def _require_device_params(self, *, reset_epoch=None):
+        with self._lock:
+            reset_epoch = self._resolve_reset_epoch_locked(reset_epoch)
+            if self._device_id:
+                return {'device_id': self._device_id}
+        device_id, _ = self._ensure_device(transfer=False, reset_epoch=reset_epoch)
         return {'device_id': device_id}
 
     def _enter_sleep_locked(self, now, idle_for):
@@ -354,7 +443,6 @@ class SpotifyPlayer:
 
     def _poll_status_tick(self):
         """Timer callback: poll quickly while playing, then slow down when idle."""
-        stale_status = None
         allow_inactive = False
         should_poll = True
         with self._lock:
@@ -367,32 +455,38 @@ class SpotifyPlayer:
             else:
                 idle_for = now - self._last_activity
                 if idle_for >= SLEEP_AFTER_SECONDS and not self._sleeping:
-                    stale_status = self._enter_sleep_locked(now, idle_for)
+                    if self._enter_sleep_locked(now, idle_for) is not None:
+                        self._publish_status_locked()
                     should_poll = False
                 elif idle_for >= IDLE_AFTER_SECONDS:
                     should_poll = not self._should_wait_slow_poll_locked(now)
-        if stale_status is not None:
-            publishing.get_publisher().send('playerstatus', stale_status)
         if should_poll:
             self._refresh_status(allow_inactive=allow_inactive)
 
-    def _poll_status(self):
+    def _poll_status(self, *, expected_reset_epoch=None, raise_on_reset=False):
         """Refresh status after a command; commands count as activity and wake the poller."""
         with self._lock:
+            if expected_reset_epoch is not None:
+                if raise_on_reset:
+                    self._raise_if_reset_locked(expected_reset_epoch)
+                elif self._reset_epoch != expected_reset_epoch:
+                    return
             self._last_activity = self._clock()
             self._sleeping = False
-        self._refresh_status()
+        self._refresh_status(expected_reset_epoch=expected_reset_epoch)
+        if expected_reset_epoch is not None and raise_on_reset:
+            with self._lock:
+                self._raise_if_reset_locked(expected_reset_epoch)
 
     def _apply_polled_playback(self, seq, playback):
         device = playback.get('device') if isinstance(playback, dict) else None
         device = device if isinstance(device, dict) else {}
         is_this_device = device.get('name') == self.device_name
         next_status = self._normalize_status(playback) if is_this_device else self._empty_status()
-        status_to_publish = None
         notify_external = False
         with self._lock:
             if seq < self._applied_seq:
-                return None, False
+                return False
             self._applied_seq = seq
             if is_this_device:
                 self._device_id = device.get('id')
@@ -403,42 +497,46 @@ class SpotifyPlayer:
                 if not self._active:
                     notify_external = True
             if self._active:
-                self._published_seq = max(self._published_seq, seq)
-                status_to_publish = dict(self._status)
-        return status_to_publish, notify_external
+                self._publish_status_locked()
+        return notify_external
 
-    def _refresh_status(self, *, allow_inactive=False):
+    def _refresh_status(self, *, allow_inactive=False, expected_reset_epoch=None):
         with self._lock:
+            if expected_reset_epoch is not None and self._reset_epoch != expected_reset_epoch:
+                return
             if (not self._active and not allow_inactive) or not self.service.oauth.connected:
                 return
             self._last_poll = self._clock()
+            reset_epoch = self._reset_epoch
             self._poll_seq += 1
             seq = self._poll_seq
         try:
             playback = self.api.get('/me/player')
-            status_to_publish, notify_external = self._apply_polled_playback(seq, playback)
+            notify_external = self._apply_polled_playback(seq, playback)
             if notify_external and self._on_external_playback is not None:
-                self._on_external_playback()
                 with self._lock:
-                    should_publish = self._active and self._published_seq < seq
-                if should_publish:
-                    self._publish_status()
-            elif status_to_publish is not None:
-                publishing.get_publisher().send('playerstatus', status_to_publish)
+                    still_current = (
+                        self._reset_epoch == reset_epoch
+                        and self._applied_seq == seq
+                    )
+                if still_current:
+                    self._on_external_playback()
+                    with self._lock:
+                        if self._active and self._published_seq < seq:
+                            self._publish_status_locked()
         except SpotifyError as error:
             logger.warning('Could not update Spotify playback status: %s', error)
         except Exception:
             logger.exception('Unexpected error updating Spotify playback status')
 
+    def _publish_status_locked(self):
+        if self._active:
+            self._published_seq = max(self._published_seq, self._applied_seq)
+            publishing.get_publisher().send('playerstatus', dict(self._status))
+
     def _publish_status(self):
         with self._lock:
-            if self._active:
-                self._published_seq = max(self._published_seq, self._applied_seq)
-                status = dict(self._status)
-            else:
-                status = None
-        if status is not None:
-            publishing.get_publisher().send('playerstatus', status)
+            self._publish_status_locked()
 
     @staticmethod
     def _empty_status():

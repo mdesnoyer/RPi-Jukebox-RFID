@@ -337,10 +337,22 @@ class GenericTimerClass:
         logger.debug("%s: State = %s", self._name, state)
         publishing.get_publisher().send(self._name, state)
 
-    def close(self):
-        """Permanently close this timer and join all active workers."""
+    def close(self, timeout: Optional[float] = None):
+        """Permanently close this timer and join active workers up to timeout."""
         current = threading.current_thread()
-        with self._lock:
+        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
+        if deadline is None:
+            acquired = self._lock.acquire()
+        else:
+            acquired = self._lock.acquire(timeout=max(0.0, deadline - monotonic()))
+        if not acquired:
+            self._closed = True
+            self._enabled = False
+            worker = self.timer_thread
+            if worker is not None:
+                worker.cancel()
+            return
+        try:
             transitioned = self._enabled
             self._closed = True
             self._enabled = False
@@ -351,10 +363,16 @@ class GenericTimerClass:
                 worker.cancel()
             if transitioned:
                 self._publish_core(enabled=False)
+        finally:
+            self._lock.release()
 
         for worker in workers:
-            if worker is not current:
+            if worker is current:
+                continue
+            if deadline is None:
                 worker.join()
+            else:
+                worker.join(max(0.0, deadline - monotonic()))
 
 
 class GenericEndlessTimerClass(GenericTimerClass):

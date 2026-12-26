@@ -110,6 +110,28 @@ ALLOW_DIRECT_IMPORTS: bool = False
 # Module level-lock for serializing execution calls via call(...)
 # Non-reentrant should be sufficient, but let's stay on the safe side for now
 _lock_module = threading.RLock()
+_package_locks: Dict[str, threading.RLock] = {}
+
+
+def _get_package_lock(package: str) -> threading.RLock:
+    with _lock_module:
+        lock = _package_locks.get(package)
+        if lock is None:
+            lock = threading.RLock()
+            _package_locks[package] = lock
+        return lock
+
+
+def _is_concurrent_target(package: str, plugin: str, method: Optional[str]) -> bool:
+    with _lock_module:
+        pack = _PLUGINS.get(package)
+        if pack is None:
+            return False
+        obj = pack.plugins.get(plugin)
+        if obj is None:
+            return False
+        target = getattr(obj, method, None) if method is not None else obj
+        return bool(getattr(target, 'plugs_concurrent', False))
 
 
 def _acquire_lock():
@@ -463,6 +485,12 @@ def tag(func: Callable) -> Callable:
     return func
 
 
+def concurrent(func: Callable) -> Callable:
+    """Mark a plugin callable as internally synchronized so calls skip the package lock."""
+    setattr(func, 'plugs_concurrent', True)
+    return func
+
+
 def initialize(func: Callable) -> Callable:
     """
     Decorator for functions that shall be called by the plugs package directly after the module is loaded
@@ -694,7 +722,8 @@ def _call(package: str, plugin: str, method: Optional[str] = None, *,
         m = f".{method}" if method is not None else ''
         logger_call.debug(f"Calling: {package}.{plugin}{m}(args={args}, kwargs={kwargs})")
 
-    func, args, kwargs = dereference(package, plugin, method, args=args, kwargs=kwargs)
+    with _lock_module:
+        func, args, kwargs = dereference(package, plugin, method, args=args, kwargs=kwargs)
     if as_thread is True:
         l_thread = threading.Thread(target=func, args=args, kwargs=kwargs, daemon=True, name=thread_name)
         l_thread.start()
@@ -717,7 +746,10 @@ def call(package: str, plugin: str, method: Optional[str] = None, *,
 
     ``package.plugin.method(*args, **kwargs)``
 
-    Calls are serialized by a thread lock. The thread lock is shared with call_ignore_errors.
+    Plugin registry lookup is protected by the module lock; calls to the same
+    package are serialized by a per-package lock (unless decorated with
+    ``@plugs.concurrent`` with its own internal locking) so slow I/O in one
+    plugin does not stall other plugins or shutdown.
 
     > [!NOTE]
     > There is no logger in this function as they all belong up-level where the exceptions are handled.
@@ -736,9 +768,10 @@ def call(package: str, plugin: str, method: Optional[str] = None, *,
     :param kwargs: Keyword arguments passed to callable
     :return: The return value from the called function, or, if started as thread the thread object
     """
-    with _lock_module:
-        result = _call(package, plugin, method, args=args, kwargs=kwargs, as_thread=as_thread, thread_name=thread_name)
-    return result
+    if _is_concurrent_target(package, plugin, method):
+        return _call(package, plugin, method, args=args, kwargs=kwargs, as_thread=as_thread, thread_name=thread_name)
+    with _get_package_lock(package):
+        return _call(package, plugin, method, args=args, kwargs=kwargs, as_thread=as_thread, thread_name=thread_name)
 
 
 def call_ignore_errors(package: str, plugin: str, method: Optional[str] = None, *,
@@ -750,9 +783,12 @@ def call_ignore_errors(package: str, plugin: str, method: Optional[str] = None, 
 
     See :func:`call` for parameter documentation.
     """
-    _acquire_lock()
     try:
-        result = _call(package, plugin, method, args=args, kwargs=kwargs, as_thread=as_thread, thread_name=thread_name)
+        if _is_concurrent_target(package, plugin, method):
+            result = _call(package, plugin, method, args=args, kwargs=kwargs, as_thread=as_thread, thread_name=thread_name)
+        else:
+            with _get_package_lock(package):
+                result = _call(package, plugin, method, args=args, kwargs=kwargs, as_thread=as_thread, thread_name=thread_name)
     except Exception as e:
         result = None
         name = f'{package}.{plugin}'
@@ -761,8 +797,6 @@ def call_ignore_errors(package: str, plugin: str, method: Optional[str] = None, 
         logger.error(f"Ignoring failed call: '{name}(args={args}, kwargs={kwargs})'")
         logger.error(f"Reason: {e.__class__.__name__}: {e}")
         logger.error(f"Detailed reason:\n{traceback.format_exc()}")
-    finally:
-        _release_lock()
     return result
 
 
