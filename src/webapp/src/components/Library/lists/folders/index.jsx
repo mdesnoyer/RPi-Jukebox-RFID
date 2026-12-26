@@ -46,7 +46,7 @@ const Folders = ({
   const [selectedPaths, setSelectedPaths] = useState(new Set());
   const [uploadSelection, setUploadSelection] = useState(emptyUploadSelection);
   const [isDragging, setIsDragging] = useState(false);
-  const currentFolder = decodeURIComponent(dir);
+  const currentFolder = dir;
 
   const search = ({ name }) => {
     if (musicFilter === '') return true;
@@ -203,6 +203,11 @@ const Folders = ({
           folders={filteredFolders}
           isManagementSelecting={isManagementSelecting}
           isSelecting={isSelecting}
+          onPlayError={(playError) => setOperationWarning(
+            typeof playError === 'string'
+              ? playError
+              : (playError?.message || t('library.playback-error', { defaultValue: 'Could not start playback.' })),
+          )}
           onToggleSelected={toggleSelected}
           registerMusicToCard={registerMusicToCard}
           selectedPaths={selectedPaths}

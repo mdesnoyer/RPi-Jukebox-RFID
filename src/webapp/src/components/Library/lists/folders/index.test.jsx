@@ -177,4 +177,27 @@ describe('responsive library file management', () => {
     expect(await screen.findByText('Uploaded')).toBeVisible();
     await waitFor(() => expect(listLibraryEntries).toHaveBeenCalledTimes(2));
   });
+
+  test('renders folders whose names contain percent signs without crashing', async () => {
+    const folderName = '100% Hits/Track %201';
+    render(
+      <MemoryRouter initialEntries={[`/library/folders/${encodeURIComponent(folderName)}`]}>
+        <Routes>
+          <Route
+            path="/library/folders/:dir"
+            element={
+              <Folders
+                isSelecting={false}
+                musicFilter=""
+                registerMusicToCard={vi.fn()}
+              />
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(listLibraryEntries).toHaveBeenCalledWith(folderName));
+    expect(await screen.findByText('Album')).toBeVisible();
+  });
 });

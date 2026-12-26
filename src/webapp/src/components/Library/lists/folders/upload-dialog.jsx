@@ -64,6 +64,7 @@ const UploadDialog = ({
 }) => {
   const { t } = useTranslation();
   const [queue, setQueue] = useState([]);
+  const [queueBatch, setQueueBatch] = useState(0);
   const [currentId, setCurrentId] = useState(null);
   const [refreshError, setRefreshError] = useState('');
   const abortController = useRef(null);
@@ -71,11 +72,18 @@ const UploadDialog = ({
   const refreshedBatch = useRef(-1);
 
   useEffect(() => {
-    if (!open) return;
-    batchNumber.current += 1;
+    if (!open) {
+      setQueue([]);
+      setCurrentId(null);
+      setRefreshError('');
+      return;
+    }
+    const nextBatch = batchNumber.current + 1;
+    batchNumber.current = nextBatch;
     refreshedBatch.current = -1;
     setRefreshError('');
     setCurrentId(null);
+    setQueueBatch(nextBatch);
     setQueue([
       ...selection.folders.map((relativePath) => ({
         entryType: 'folder',
@@ -189,19 +197,20 @@ const UploadDialog = ({
       !open
       || !isFinished
       || !hasCompletedChange
-      || refreshedBatch.current === batchNumber.current
+      || queueBatch !== batchNumber.current
+      || refreshedBatch.current === queueBatch
     ) {
       return;
     }
 
-    refreshedBatch.current = batchNumber.current;
+    refreshedBatch.current = queueBatch;
     refreshLibrary()
       .then(onLibraryChanged)
       .catch((error) => {
         setRefreshError(translateLibraryError(t, error));
         onLibraryChanged();
       });
-  }, [hasCompletedChange, isFinished, onLibraryChanged, open, t]);
+  }, [hasCompletedChange, isFinished, onLibraryChanged, open, queueBatch, t]);
 
   const cancelItem = (id) => {
     if (id === currentId) {

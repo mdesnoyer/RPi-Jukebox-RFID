@@ -18,6 +18,7 @@ const FolderList = ({
   folders,
   isManagementSelecting,
   isSelecting,
+  onPlayError,
   onToggleSelected,
   registerMusicToCard,
   selectedPaths,
@@ -25,11 +26,9 @@ const FolderList = ({
   const { t } = useTranslation();
 
   const getParentDir = (dir) => {
-    const decodedDir = decodeURIComponent(dir);
+    if (dir === ROOT_DIR) return undefined;
 
-    if (decodedDir === ROOT_DIR) return undefined;
-
-    const parentDir = dropLast(1, decodedDir.split('/')).join('/') || ROOT_DIR;
+    const parentDir = dropLast(1, dir.split('/')).join('/') || ROOT_DIR;
     return parentDir;
   }
 
@@ -52,6 +51,7 @@ const FolderList = ({
           isManagementSelecting={isManagementSelecting}
           isSelecting={isSelecting}
           isSelected={selectedPaths.has(folder.relpath)}
+          onPlayError={onPlayError}
           onToggleSelected={onToggleSelected}
           registerMusicToCard={registerMusicToCard}
         />

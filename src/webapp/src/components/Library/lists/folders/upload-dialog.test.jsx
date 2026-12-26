@@ -177,3 +177,57 @@ test('does not upload descendants when their parent folder creation fails', asyn
   expect(await screen.findByText('Parent folder failed')).toBeVisible();
   expect(uploadLibraryFile).not.toHaveBeenCalled();
 });
+
+test('refreshes the library again after a second upload batch', async () => {
+  const secondUpload = deferred();
+  uploadLibraryFile
+    .mockResolvedValueOnce({ path: 'Album/first.mp3' })
+    .mockReturnValueOnce(secondUpload.promise);
+  refreshLibrary.mockResolvedValue({ update_id: '1' });
+  const onLibraryChanged = vi.fn();
+  const first = new File(['a'], 'first.mp3');
+  const second = new File(['b'], 'second.mp3');
+
+  const { rerender } = render(
+    <UploadDialog
+      folder="Album"
+      onClose={vi.fn()}
+      onLibraryChanged={onLibraryChanged}
+      open
+      selection={{ files: [{ file: first, relativePath: 'first.mp3' }], folders: [] }}
+    />,
+  );
+  await waitFor(() => expect(refreshLibrary).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(onLibraryChanged).toHaveBeenCalledTimes(1));
+
+  // Close and reopen with a new batch.
+  rerender(
+    <UploadDialog
+      folder="Album"
+      onClose={vi.fn()}
+      onLibraryChanged={onLibraryChanged}
+      open={false}
+      selection={{ files: [], folders: [] }}
+    />,
+  );
+  rerender(
+    <UploadDialog
+      folder="Album"
+      onClose={vi.fn()}
+      onLibraryChanged={onLibraryChanged}
+      open
+      selection={{ files: [{ file: second, relativePath: 'second.mp3' }], folders: [] }}
+    />,
+  );
+
+  await waitFor(() => expect(uploadLibraryFile).toHaveBeenCalledTimes(2));
+  // Must not refresh prematurely before the second upload completes.
+  expect(refreshLibrary).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    secondUpload.resolve({ path: 'Album/second.mp3' });
+    await secondUpload.promise;
+  });
+  await waitFor(() => expect(refreshLibrary).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(onLibraryChanged).toHaveBeenCalledTimes(2));
+});
