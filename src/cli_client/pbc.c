@@ -63,6 +63,7 @@ typedef struct
     char object [MAX_STRLEN];
     char package [MAX_STRLEN];
     char method [MAX_STRLEN];
+    int has_method;
     char params [MAX_PARAMS][MAX_STRLEN];
     int num_params;
     char address [MAX_STRLEN];
@@ -237,32 +238,76 @@ int send_http_request_and_wait_response(char * request, int request_len, char * 
 }
 
 
-void * connect_and_send_request(t_request * tr)
+int connect_and_send_request(t_request * tr)
 {
     char json_request[MAX_REQEST_STRLEN];
     char json_response[MAX_REQEST_STRLEN];
-    char kwargs[MAX_STRLEN * 8];
+    char kwargs[MAX_STRLEN * (MAX_PARAMS + 1)];
+    size_t kwargs_len = 0;
     size_t json_len;
+    int written;
     int n;
 
-    if (tr->num_params > 0)
+    written = snprintf(kwargs, sizeof(kwargs), "\"kwargs\":{");
+    if (written < 0 || (size_t)written >= sizeof(kwargs))
     {
-        sprintf(kwargs, "\"kwargs\":{");
-
-        for (n = 0;n < tr->num_params;)
-        {
-            strcat(kwargs,tr->params[n]);
-            n++;
-            if (n < tr->num_params) strcat(kwargs,",");
-        }
-
-        strcat(kwargs,"},");
-
+        fprintf(stderr, "Failed to encode RPC parameters\n");
+        return -1;
     }
-    else sprintf(kwargs, "\"kwargs\":{},");
+    kwargs_len = (size_t)written;
 
-    snprintf(json_request,MAX_REQEST_STRLEN,"{\"package\": \"%s\", \"plugin\": \"%s\", \"method\": \"%s\", %s\"id\":%d}",tr->package,tr->object,tr->method,kwargs,123);
-    json_len = strlen(json_request);
+    for (n = 0; n < tr->num_params; n++)
+    {
+        written = snprintf(
+            kwargs + kwargs_len,
+            sizeof(kwargs) - kwargs_len,
+            "%s%s",
+            (n > 0) ? "," : "",
+            tr->params[n]);
+        if (written < 0 || (size_t)written >= sizeof(kwargs) - kwargs_len)
+        {
+            fprintf(stderr, "RPC parameters exceed maximum request size\n");
+            return -1;
+        }
+        kwargs_len += (size_t)written;
+    }
+
+    written = snprintf(kwargs + kwargs_len, sizeof(kwargs) - kwargs_len, "},");
+    if (written < 0 || (size_t)written >= sizeof(kwargs) - kwargs_len)
+    {
+        fprintf(stderr, "RPC parameters exceed maximum request size\n");
+        return -1;
+    }
+
+    if (tr->has_method)
+    {
+        written = snprintf(
+            json_request,
+            sizeof(json_request),
+            "{\"package\": \"%s\", \"plugin\": \"%s\", \"method\": \"%s\", %s\"id\":%d}",
+            tr->package,
+            tr->object,
+            tr->method,
+            kwargs,
+            123);
+    }
+    else
+    {
+        written = snprintf(
+            json_request,
+            sizeof(json_request),
+            "{\"package\": \"%s\", \"plugin\": \"%s\", %s\"id\":%d}",
+            tr->package,
+            tr->object,
+            kwargs,
+            123);
+    }
+    if (written < 0 || (size_t)written >= sizeof(json_request))
+    {
+        fprintf(stderr, "RPC request exceeds maximum size\n");
+        return -1;
+    }
+    json_len = (size_t)written;
 
     if (g_verbose) printf("Sending Request (%zu Bytes):\n%s\n",json_len,json_request);
 
@@ -271,21 +316,67 @@ void * connect_and_send_request(t_request * tr)
     return 0;
 }
 
+static int is_json_number(const char * value)
+{
+    const char * p = value;
+    /* Match RFC 8259 section 6: [ minus ] int [ frac ] [ exp ]. */
+    if (*p == '-') p++;
+    if (*p == '0')
+    {
+        p++;
+    }
+    else if (*p >= '1' && *p <= '9')
+    {
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    else
+    {
+        return 0;
+    }
+    if (*p == '.')
+    {
+        p++;
+        if (!isdigit((unsigned char)*p)) return 0;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    if (*p == 'e' || *p == 'E')
+    {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (!isdigit((unsigned char)*p)) return 0;
+        while (isdigit((unsigned char)*p)) p++;
+    }
+    return *p == '\0';
+}
+
 int check_and_map_parameters_to_json(char * arg, t_request * tr)
 {
+    char * sep = strchr(arg, ':');
     char * name;
     char * value;
-    char * fmt;
-    int ret = 0;
-    if (strchr(arg, ':') != NULL)
+    const char * fmt;
+    int written;
+
+    if (sep == NULL) return 0;
+    if (tr->num_params >= MAX_PARAMS)
     {
-        name = strtok(arg, ":");
-        value = strtok(NULL, ":");
-        fmt = (isdigit(*value)||*value=='-') ? "\"%s\":%s"  : "\"%s\":\"%s\"";
-        snprintf (tr->params[tr->num_params++],MAX_STRLEN, fmt,name,value);
-        ret = 1;
+        fprintf(stderr, "Too many parameters (maximum %d)\n", MAX_PARAMS);
+        return -1;
     }
-    return (ret);
+
+    /* Split only on the first ':' so values such as spotify:album:... stay intact. */
+    *sep = '\0';
+    name = arg;
+    value = sep + 1;
+    fmt = is_json_number(value) ? "\"%s\":%s" : "\"%s\":\"%s\"";
+    written = snprintf(tr->params[tr->num_params], MAX_STRLEN, fmt, name, value);
+    if (written < 0 || written >= MAX_STRLEN)
+    {
+        fprintf(stderr, "Parameter '%s' exceeds maximum length\n", name);
+        return -1;
+    }
+    tr->num_params++;
+    return 1;
 }
 
 
@@ -346,14 +437,15 @@ int HandleOptions(int argc,char *argv[], t_request * tr)
         puts ("option -a\n");
         break;
       case 'p':
-        strncpy (tr->package,optarg,MAX_STRLEN);
+        snprintf(tr->package, MAX_STRLEN, "%s", optarg);
         break;
       case 'o':
-        strncpy (tr->object,optarg,MAX_STRLEN);
+        snprintf(tr->object, MAX_STRLEN, "%s", optarg);
         break;
 
       case 'm':
-        strncpy (tr->method,optarg,MAX_STRLEN);
+        snprintf(tr->method, MAX_STRLEN, "%s", optarg);
+        tr->has_method = 1;
         break;
 
       case 'v':
@@ -361,7 +453,7 @@ int HandleOptions(int argc,char *argv[], t_request * tr)
         break;
 
       case 'a':
-        strncpy (tr->address,optarg,MAX_STRLEN);
+        snprintf(tr->address, MAX_STRLEN, "%s", optarg);
         break;
 
       default:
@@ -375,7 +467,10 @@ int HandleOptions(int argc,char *argv[], t_request * tr)
   {
     while (optind < argc)
     {
-        check_and_map_parameters_to_json(argv[optind++], tr);
+        if (check_and_map_parameters_to_json(argv[optind++], tr) < 0)
+        {
+            exit(1);
+        }
     }
   }
 
@@ -389,7 +484,10 @@ int main(int argc,char *argv[])
     bzero(&tr, sizeof(t_request));
 
     HandleOptions(argc,argv,&tr);
-    connect_and_send_request(&tr);
+    if (connect_and_send_request(&tr) != 0)
+    {
+        return 1;
+    }
 
     return 0;
 }
