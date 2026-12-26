@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { omit } from 'ramda';
 import { useTranslation } from 'react-i18next';
 
@@ -14,8 +14,9 @@ const CardsRegister = () => {
   } = useContext(PubSubContext);
   const { state: locationState } = useLocation();
   const { registerCard } = locationState || {};
+  const initialSwipedCardId = useRef(swipedCardId);
 
-  const [cardId, setCardId] = useState(undefined);
+  const [cardId, setCardId] = useState(registerCard?.cardId);
   const [actionData, setActionData] = useState(registerCard?.actionData || {});
 
   useEffect(() => {
@@ -23,8 +24,18 @@ const CardsRegister = () => {
   }, [setState]);
 
   useEffect(() => {
-    setCardId(swipedCardId || registerCard?.cardId);
-  }, [registerCard, swipedCardId])
+    if (registerCard?.cardId) {
+      setCardId(registerCard.cardId);
+      return;
+    }
+    if (!swipedCardId) {
+      initialSwipedCardId.current = undefined;
+      return;
+    }
+    if (swipedCardId !== initialSwipedCardId.current) {
+      setCardId(swipedCardId);
+    }
+  }, [registerCard?.cardId, swipedCardId]);
 
   return (
     <CardsForm

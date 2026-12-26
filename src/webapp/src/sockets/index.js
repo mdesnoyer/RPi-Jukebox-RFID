@@ -13,12 +13,13 @@ import {
 
 const REQUEST_TIMEOUT_MS = 15000;
 const RECONNECT_MIN_MS = 1000;
-const RECONNECT_MAX_MS = 30000;
+const RECONNECT_MAX_MS = 10000;
 
 let eventSocket = null;
 let reconnectTimer = null;
 let reconnectDelay = RECONNECT_MIN_MS;
 let hasAttemptedConnection = false;
+let wakeListenersAttached = false;
 const eventListeners = new Set();
 
 const currentTopics = () => (
@@ -87,6 +88,70 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
 }
 
+function pruneSubscribedTopics(record, events) {
+  if (!record || typeof record !== 'object') {
+    return record;
+  }
+  let changed = false;
+  const next = { ...record };
+  Object.keys(next).forEach((topic) => {
+    if (events.some(subscription => topic.startsWith(subscription))) {
+      delete next[topic];
+      changed = true;
+    }
+  });
+  return changed ? next : record;
+}
+
+function clearSubscribedTopics() {
+  eventListeners.forEach(({ setState, setMeta, events }) => {
+    setState(state => pruneSubscribedTopics(state, events));
+    if (setMeta) {
+      setMeta(meta => pruneSubscribedTopics(meta, events));
+    }
+  });
+}
+
+function handleWake() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return;
+  }
+  if (
+    eventListeners.size === 0 ||
+    (eventSocket !== null && [0, 1].includes(eventSocket.readyState))
+  ) {
+    return;
+  }
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectDelay = RECONNECT_MIN_MS;
+  connectEventSocket();
+}
+
+function attachWakeListeners() {
+  if (wakeListenersAttached) return;
+  wakeListenersAttached = true;
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleWake);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleWake);
+  }
+}
+
+function detachWakeListeners() {
+  if (!wakeListenersAttached) return;
+  wakeListenersAttached = false;
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('online', handleWake);
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleWake);
+  }
+}
+
 function connectEventSocket() {
   if (
     eventListeners.size === 0 ||
@@ -105,6 +170,11 @@ function connectEventSocket() {
       return;
     }
     reconnectDelay = RECONNECT_MIN_MS;
+    // Clear cached subscribed topics on reconnect so topics revoked while
+    // offline do not linger when the server replays only active entries.
+    if (isReconnect) {
+      clearSubscribedTopics();
+    }
     sendSubscription('subscribe', Array.from(currentTopics()));
     if (isReconnect) {
       eventListeners.forEach(({ onReconnect }) => {
@@ -142,6 +212,7 @@ const initSockets = ({ setState, setMeta, onReconnect, events = [] }) => {
   eventListeners.add(listener);
   const addedTopics = events.filter(topic => !previousTopics.has(topic));
 
+  attachWakeListeners();
   connectEventSocket();
   sendSubscription('subscribe', addedTopics);
 
@@ -152,6 +223,7 @@ const initSockets = ({ setState, setMeta, onReconnect, events = [] }) => {
     sendSubscription('unsubscribe', removedTopics);
 
     if (eventListeners.size === 0) {
+      detachWakeListeners();
       hasAttemptedConnection = false;
       reconnectDelay = RECONNECT_MIN_MS;
       if (reconnectTimer !== null) {

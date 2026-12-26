@@ -38,7 +38,9 @@ const SeekBar = () => {
   // Only send commend to backend when user committed to new position
   // We don't send it while seeking (too many useless requests)
   const playFromNewTime = () => {
-    request('seek', { new_time: timeElapsed.toFixed(3) });
+    const numericElapsed = parseFloat(timeElapsed);
+    const safeElapsed = Number.isFinite(numericElapsed) ? numericElapsed : 0;
+    request('seek', { new_time: safeElapsed.toFixed(3) });
     setIsSeeking(false);
   };
 
@@ -46,7 +48,7 @@ const SeekBar = () => {
     // Avoid updating time and progress when user is seeking to new
     // song position
     if (!isSeeking) {
-      const elapsed = playerstatus?.elapsed;
+      const elapsed = parseFloat(playerstatus?.elapsed) || 0;
       setTimeElapsed(elapsed);
       setProgress(timeToProgress(timeTotal, elapsed));
     }

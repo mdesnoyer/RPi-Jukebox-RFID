@@ -10,23 +10,44 @@ import request from '../../../../../utils/request';
 
 const SelectecSingle = ({ values: [song_url, provider] }) => {
   const { t } = useTranslation();
-  const [song, setSong] = useState({});
+  const [song, setSong] = useState(null);
   const [error, setError] = useState(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(Boolean(song_url));
 
   useEffect(() => {
+    let isCurrent = true;
+    if (!song_url) {
+      setSong(null);
+      setError(null);
+      setIsLoading(false);
+      return () => {
+        isCurrent = false;
+      };
+    }
     const getSongList = async () => {
       setIsLoading(true);
+      setError(null);
       const { result, error } = await request('getSongByUrl', { song_url, provider });
+      if (!isCurrent) return;
       setIsLoading(false);
 
-      if(result) {
+      if (error) {
+        setSong(null);
+        setError(error);
+      }
+      else if (Array.isArray(result) && result.length > 0 && result[0]) {
         setSong(result[0]);
       }
-      if(error) setError(error);
+      else {
+        setSong(null);
+        setError(new Error('Song not found'));
+      }
     }
 
     getSongList();
+    return () => {
+      isCurrent = false;
+    };
   }, [provider, song_url]);
 
   if (error) {
@@ -52,7 +73,7 @@ const SelectecSingle = ({ values: [song_url, provider] }) => {
     );
   }
 
-  if (song_url) {
+  if (song_url && song) {
     return (
       <List sx={{ width: '100%' }}>
         <SongListItem song={song} />

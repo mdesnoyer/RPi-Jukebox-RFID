@@ -65,4 +65,13 @@ test('player card contracts preserve provider-qualified content', () => {
     undefined,
     undefined,
   ]);
+
+  expect(commands.play_folder.argKeys).toEqual(['folder', 'recursive']);
+  const recursiveFolder = buildActionData('play_music', 'play_folder', {
+    folder: 'stories',
+    recursive: true,
+  });
+  expect(getArgsValues(recursiveFolder)).toEqual(['stories', true]);
+  const legacyFolder = buildActionData('play_music', 'play_folder', ['stories']);
+  expect(getArgsValues(legacyFolder)).toEqual(['stories', false]);
 });

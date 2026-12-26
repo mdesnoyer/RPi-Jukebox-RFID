@@ -52,18 +52,22 @@ const Volume = () => {
   }, [isChangingVolume, volume, mute]);
 
   useEffect(() => {
+    let isCurrent = true;
     const fetchVolume = async () =>  {
-      const { result } = await request('getVolume');
-      setVolume(result);
+      const { result, error } = await request('getVolume');
+      if (isCurrent && !error && typeof result === 'number') setVolume(result);
     }
 
     const fetchMaxVolume = async () =>  {
-      const { result } = await request('getMaxVolume');
-      setMaxVolume(result);
+      const { result, error } = await request('getMaxVolume');
+      if (isCurrent && !error && typeof result === 'number') setMaxVolume(result);
     }
 
     fetchVolume();
     fetchMaxVolume();
+    return () => {
+      isCurrent = false;
+    };
   }, []);
 
   const labelIcon = () => (
