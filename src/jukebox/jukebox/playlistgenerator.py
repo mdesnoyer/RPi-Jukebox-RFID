@@ -102,7 +102,7 @@ def decode_podcast_core(url, playlist):
         return
     if r.status_code != 200:
         logger.error(f"Got error code {r.status_code} fetching from '{url}'")
-    er = enclosure_re.findall(r.content.decode(r.encoding) or 'utf-8')
+    er = enclosure_re.findall(r.content.decode(r.encoding or 'utf-8'))
     if len(er) == 0:
         logger.error(f"Zero file entries in parsed content from '{url}'")
     for exp in er:
