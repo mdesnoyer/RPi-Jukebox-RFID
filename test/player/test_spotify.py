@@ -623,7 +623,7 @@ def test_player_status_matches_existing_mpd_webapp_contract():
     assert status['elapsed'] == '12.0'
     assert status['duration'] == '61.0'
     assert status['random'] == '1'
-    assert status['repeat'] == '0'
+    assert status['repeat'] == '1'
     assert status['single'] == '1'
     assert status['provider'] == 'spotify'
 
@@ -732,3 +732,183 @@ def test_web_api_logs_hourly_request_count(caplog):
         api.get('/me/player')
 
     assert 'Spotify API: 3 requests in the last 60 min' in caplog.text
+
+
+def test_stop_swallows_spotify_errors_and_clears_status(monkeypatch):
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    api = FakePlaybackApi()
+
+    def failing_put(path, params=None, json_body=None):
+        if path == '/me/player/pause':
+            raise SpotifyError('Spotify unavailable', status=503)
+
+    api.put = failing_put
+    service = SimpleNamespace(
+        api=api,
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    spotify = SpotifyPlayer(service)
+    spotify._device_id = 'device-id'
+    spotify._status = {'state': 'play', 'provider': 'spotify'}
+    local = SimpleNamespace(set_active=Mock(), stop=Mock(), play_single=Mock())
+
+    coordinator = PlayerCoordinator()
+    coordinator.register_backend('mpd', local)
+    coordinator.register_backend('spotify', spotify, make_active=True)
+
+    # Switching back to local MPD must succeed even when Spotify pause fails with 503.
+    coordinator.play_single('local.mp3')
+
+    assert coordinator.get_active_backend() == 'mpd'
+    assert spotify.playerstatus()['state'] == 'stop'
+    local.play_single.assert_called_once_with('local.mp3')
+
+
+def test_playback_controls_resolve_device_without_transfer_or_type_error(monkeypatch):
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    for action in (
+        lambda p: p.pause(1),
+        lambda p: p.prev(),
+        lambda p: p.next(),
+        lambda p: p.seek(12.5),
+        lambda p: p.shuffle('enable'),
+        lambda p: p.repeat('toggle'),
+    ):
+        api = FakePlaybackApi(active=False)
+        service = SimpleNamespace(
+            api=api,
+            catalog=SimpleNamespace(),
+            device_name='Phoniebox',
+            oauth=SimpleNamespace(connected=True),
+        )
+        player = SpotifyPlayer(service)
+        player._active = True
+        assert player._device_id is None
+
+        action(player)
+
+        # Must resolve Phoniebox's device_id and include it without stealing playback via PUT /me/player.
+        assert all(call[:2] != ('PUT', '/me/player') for call in api.calls)
+        control_calls = [
+            call for call in api.calls
+            if call[1] not in ('/me/player/devices', '/me/player')
+        ]
+        assert len(control_calls) == 1
+        assert control_calls[0][2]['device_id'] == 'device-id'
+
+
+def test_ensure_device_handles_empty_204_devices_response(monkeypatch):
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    api = SimpleNamespace(get=lambda path, params=None: None)
+    service = SimpleNamespace(
+        api=api,
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    player = SpotifyPlayer(service)
+
+    with pytest.raises(SpotifyError) as error:
+        player._ensure_device()
+    assert error.value.code == 'spotify_device_unavailable'
+
+
+def test_replay_if_stopped_starts_when_stopped_and_is_noop_when_playing(monkeypatch):
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    api = FakePlaybackApi(active=True)
+    service = SimpleNamespace(
+        api=api,
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    player = SpotifyPlayer(service)
+    player._active = True
+    player.play_album('Artist', 'Album', 'spotify:album:album-id')
+    api.calls.clear()
+
+    player._status = {'state': 'play', 'provider': 'spotify'}
+    player.replay_if_stopped()
+    assert api.calls == []
+
+    player._status = {'state': 'stop', 'provider': 'spotify'}
+    player.replay_if_stopped()
+    play_calls = [call for call in api.calls if call[:2] == ('PUT', '/me/player/play')]
+    assert play_calls == [
+        ('PUT', '/me/player/play', {'device_id': 'device-id'}, {'context_uri': 'spotify:album:album-id'}),
+    ]
+
+
+def test_repeat_toggle_cycles_through_context_track_and_off(monkeypatch):
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    api = FakePlaybackApi(active=True)
+    service = SimpleNamespace(
+        api=api,
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    player = SpotifyPlayer(service)
+    player._device_id = 'device-id'
+
+    player._status = {'repeat': '0', 'single': '0'}
+    player.repeat('toggle')
+    player._status = {'repeat': '1', 'single': '0'}
+    player.repeat('toggle')
+    player._status = {'repeat': '1', 'single': '1'}
+    player.repeat('toggle')
+
+    repeat_states = [
+        call[2]['state'] for call in api.calls if call[:2] == ('PUT', '/me/player/repeat')
+    ]
+    assert repeat_states == ['context', 'track', 'off']
+
+
+def test_toggle_restarts_last_body_when_stopped_and_resumes_when_paused(monkeypatch):
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    api = FakePlaybackApi(active=True)
+    service = SimpleNamespace(
+        api=api,
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    player = SpotifyPlayer(service)
+    assert player.has_last_playback() is False
+
+    player.play_album('Artist', 'Album', 'spotify:album:album-id')
+    assert player.has_last_playback() is True
+
+    # Playing -> toggle pauses.
+    api.calls.clear()
+    player._status = {'state': 'play', 'provider': 'spotify'}
+    player.toggle()
+    assert [c[:2] for c in api.calls if c[0] == 'PUT'] == [('PUT', '/me/player/pause')]
+
+    # Paused -> toggle resumes with json_body=None without restarting from track 1.
+    api.calls.clear()
+    player._status = {'state': 'pause', 'provider': 'spotify'}
+    player.toggle()
+    assert [c for c in api.calls if c[:2] == ('PUT', '/me/player/play')] == [
+        ('PUT', '/me/player/play', {'device_id': 'device-id'}, None),
+    ]
+
+    # Stopped -> toggle restarts the saved context_uri.
+    api.calls.clear()
+    player._status = {'state': 'stop', 'provider': 'spotify'}
+    player.toggle()
+    assert [c for c in api.calls if c[:2] == ('PUT', '/me/player/play')] == [
+        ('PUT', '/me/player/play', {'device_id': 'device-id'}, {'context_uri': 'spotify:album:album-id'}),
+    ]
+
+    # Stopped with no saved body -> falls back to plain play().
+    api.calls.clear()
+    player._last_playback_body = None
+    assert player.has_last_playback() is False
+    player._status = {'state': 'stop', 'provider': 'spotify'}
+    player.toggle()
+    assert [c for c in api.calls if c[:2] == ('PUT', '/me/player/play')] == [
+        ('PUT', '/me/player/play', {'device_id': 'device-id'}, None),
+    ]
