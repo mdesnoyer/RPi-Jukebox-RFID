@@ -55,6 +55,7 @@ class EventBroker:
                     'type': 'event',
                     'topic': topic,
                     'data': data,
+                    'replay': True,
                 })
 
     @staticmethod

@@ -40,6 +40,8 @@ import {
 } from '../../utils/spotify-api';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
+const POLL_INTERVAL_MS = 1500;
+const POLL_TIMEOUT_MS = 10 * 60 * 1000;
 
 // Spotify only allows plain HTTP redirects to loopback addresses. When the
 // redirect points at a loopback address this browser does not serve the Web App
@@ -70,32 +72,75 @@ const SettingsSpotify = () => {
   // in a Spotify app, so a new connection ends with that reminder.
   const [isPairing, setIsPairing] = useState(false);
   const pollTimer = useRef(null);
+  const pollInFlight = useRef(false);
+  const pollStartedAt = useRef(0);
+  const pollGeneration = useRef(0);
+  const pollAbortController = useRef(null);
+  const loadGeneration = useRef(0);
+  const isMounted = useRef(true);
   const popupRef = useRef(null);
 
-  const loadStatus = useCallback(async () => {
+  const stopPolling = useCallback(() => {
+    window.clearInterval(pollTimer.current);
+    pollTimer.current = null;
+    pollGeneration.current += 1;
+    pollInFlight.current = false;
+    loadGeneration.current += 1;
+    if (pollAbortController.current) {
+      pollAbortController.current.abort();
+      pollAbortController.current = null;
+    }
+  }, []);
+
+  const loadStatus = useCallback(async ({ signal, isStale } = {}) => {
+    const currentLoad = loadGeneration.current + 1;
+    loadGeneration.current = currentLoad;
+    const stale = () => (
+      !isMounted.current ||
+      loadGeneration.current !== currentLoad ||
+      Boolean(isStale?.())
+    );
+    const requestOptions = signal ? { signal } : undefined;
     try {
-      const [nextStatus, nextLibrary] = await Promise.all([
-        getSpotifyStatus(),
-        getSpotifyLibrary(),
+      const [statusResult, libraryResult] = await Promise.allSettled([
+        getSpotifyStatus(requestOptions),
+        getSpotifyLibrary(requestOptions),
       ]);
-      setStatus(nextStatus);
-      setLibrary(nextLibrary);
-      setError(null);
+      if (stale()) return null;
+      let nextStatus = null;
+      const errors = [];
+      if (statusResult.status === 'fulfilled') {
+        nextStatus = statusResult.value;
+        setStatus(nextStatus);
+      }
+      else {
+        errors.push(statusResult.reason?.message || String(statusResult.reason));
+      }
+      if (libraryResult.status === 'fulfilled') {
+        setLibrary(libraryResult.value);
+      }
+      else {
+        setLibrary(null);
+        errors.push(libraryResult.reason?.message || String(libraryResult.reason));
+      }
+      setError(errors.length > 0 ? errors.join(' ') : null);
       return nextStatus;
     }
-    catch (requestError) {
-      setError(requestError.message);
-      return null;
-    }
     finally {
-      setIsLoading(false);
+      if (!stale()) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    isMounted.current = true;
     loadStatus();
-    return () => window.clearInterval(pollTimer.current);
-  }, [loadStatus]);
+    return () => {
+      isMounted.current = false;
+      stopPolling();
+    };
+  }, [loadStatus, stopPolling]);
 
   const closePopup = () => {
     const popup = popupRef.current;
@@ -128,21 +173,51 @@ const SettingsSpotify = () => {
     setIsLoading(true);
     try {
       const { authorization_url } = await startSpotifyAuthorization();
+      if (!isMounted.current) return;
       popup.location.href = authorization_url;
       if (pasteMode) setIsPasting(true);
 
-      window.clearInterval(pollTimer.current);
+      stopPolling();
+      const generation = pollGeneration.current;
+      pollStartedAt.current = Date.now();
       pollTimer.current = window.setInterval(async () => {
-        const nextStatus = await loadStatus();
-        if (nextStatus?.connected || (!pasteMode && popup.closed)) {
-          window.clearInterval(pollTimer.current);
-          closePopup();
-          if (nextStatus?.connected) {
-            stopPasting();
-            setIsPairing(true);
+        if (pollGeneration.current !== generation) return;
+        if (Date.now() - pollStartedAt.current >= POLL_TIMEOUT_MS) {
+          stopPolling();
+          setIsLoading(false);
+          setError(t('settings.spotify.poll-timeout', {
+            defaultValue: 'Spotify sign-in timed out. Please try connecting again.',
+          }));
+          return;
+        }
+        if (pollInFlight.current) return;
+        pollInFlight.current = true;
+        const controller = new AbortController();
+        pollAbortController.current = controller;
+        try {
+          const nextStatus = await loadStatus({
+            signal: controller.signal,
+            isStale: () => pollGeneration.current !== generation,
+          });
+          if (pollGeneration.current !== generation || !isMounted.current) return;
+          if (nextStatus?.connected || (!pasteMode && popup.closed)) {
+            stopPolling();
+            closePopup();
+            if (nextStatus?.connected) {
+              stopPasting();
+              setIsPairing(true);
+            }
           }
         }
-      }, 1500);
+        finally {
+          if (pollGeneration.current === generation) {
+            pollInFlight.current = false;
+            if (pollAbortController.current === controller) {
+              pollAbortController.current = null;
+            }
+          }
+        }
+      }, POLL_INTERVAL_MS);
     }
     catch (requestError) {
       closePopup();
@@ -152,7 +227,7 @@ const SettingsSpotify = () => {
   };
 
   const cancelPasting = () => {
-    window.clearInterval(pollTimer.current);
+    stopPolling();
     closePopup();
     stopPasting();
     setIsLoading(false);
@@ -163,7 +238,7 @@ const SettingsSpotify = () => {
     setIsCompleting(true);
     try {
       await completeSpotifyAuthorization(pastedUrl.trim());
-      window.clearInterval(pollTimer.current);
+      stopPolling();
       closePopup();
       stopPasting();
       await loadStatus();
@@ -180,6 +255,7 @@ const SettingsSpotify = () => {
   };
 
   const disconnect = async () => {
+    stopPolling();
     setIsLoading(true);
     try {
       await disconnectSpotify();
@@ -313,14 +389,26 @@ const SettingsSpotify = () => {
             </Button>
           )
           : (
-            <Button
-              disabled={isLoading || !status?.enabled || !status?.configured}
-              onClick={connect}
-              startIcon={<LinkIcon />}
-              variant="contained"
-            >
-              {t('settings.spotify.connect')}
-            </Button>
+            <>
+              {status?.enabled && status?.configured && needsPastedRedirect(status?.redirect_uri) &&
+                <Button
+                  disabled={isLoading}
+                  onClick={() => setIsPasting(true)}
+                >
+                  {t('settings.spotify.paste.reopen', {
+                    defaultValue: 'Paste redirect address',
+                  })}
+                </Button>
+              }
+              <Button
+                disabled={isLoading || !status?.enabled || !status?.configured}
+                onClick={connect}
+                startIcon={<LinkIcon />}
+                variant="contained"
+              >
+                {t('settings.spotify.connect')}
+              </Button>
+            </>
           )
         }
       </CardActions>

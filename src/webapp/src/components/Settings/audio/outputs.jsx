@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { findIndex, propEq } from 'ramda';
 
 import {
   CircularProgress,
@@ -33,27 +32,30 @@ const Outputs = () => {
   }
 
   useEffect(() => {
+    let isCurrent = true;
     const fetchAudioOutputs = async () =>  {
-      const {
-        result: { active_sink, sink_list },
-        error
-      } = await request('getAudioOutputs');
+      const { result, error } = await request('getAudioOutputs');
+      if (!isCurrent) return;
       setIsLoading(false);
 
-      if (error) {
+      if (error || !result) {
         setIsError(true);
         return console.error(error);
       }
 
-      const activeSinkIndex = findIndex(
-        propEq('pulse_sink_name', active_sink)
-      )(sink_list);
+      const { active_sink, sink_list = [] } = result;
+      const activeSinkIndex = sink_list.findIndex(
+        ({ pulse_sink_name }) => pulse_sink_name === active_sink,
+      );
 
-      setActiveSink(activeSinkIndex);
+      setActiveSink(activeSinkIndex >= 0 ? activeSinkIndex : null);
       setSinkList(sink_list);
     }
 
     fetchAudioOutputs();
+    return () => {
+      isCurrent = false;
+    };
   }, []);
 
   return (

@@ -7,16 +7,22 @@ import { SUBSCRIPTIONS } from '../../config';
 
 const PubSubProvider = ({ children }) => {
   const [state, setState] = useState({});
+  const [eventMeta, setEventMeta] = useState({});
+  const [connectionVersion, setConnectionVersion] = useState(0);
 
   // Initialize sockets for player context
   useEffect(() => (
     initSockets({
       events: without(['playerstatus'], SUBSCRIPTIONS),
       setState,
+      setMeta: setEventMeta,
+      onReconnect: () => setConnectionVersion(version => version + 1),
     })
   ), []);
 
   const context = {
+    connectionVersion,
+    eventMeta,
     setState,
     state,
   };

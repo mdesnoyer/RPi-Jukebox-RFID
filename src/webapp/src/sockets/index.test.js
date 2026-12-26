@@ -200,4 +200,92 @@ describe('initSockets', () => {
 
     cleanup();
   });
+
+  test('tracks replay metadata via optional setMeta and clears it on revoke', () => {
+    let state = {};
+    let meta = {};
+    const cleanup = initSockets({
+      events: ['timers'],
+      setState: updater => { state = updater(state); },
+      setMeta: updater => { meta = updater(meta); },
+    });
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+
+    socket.message({
+      type: 'event',
+      topic: 'timers.timer_shutdown',
+      data: { enabled: true, remaining_seconds: 3600 },
+      replay: true,
+    });
+    expect(state['timers.timer_shutdown']).toEqual({ enabled: true, remaining_seconds: 3600 });
+    expect(meta['timers.timer_shutdown']).toEqual({ replay: true });
+
+    socket.message({
+      type: 'event',
+      topic: 'timers.timer_shutdown',
+      data: { enabled: true, remaining_seconds: 120 },
+    });
+    expect(meta['timers.timer_shutdown']).toEqual({ replay: false });
+
+    socket.message({
+      type: 'revoke',
+      topic: 'timers.timer_shutdown',
+    });
+    expect(meta).toEqual({});
+
+    cleanup();
+  });
+
+  test('invokes optional onReconnect only on reconnect and resets after last listener cleans up', () => {
+    vi.useFakeTimers();
+    const onReconnect = vi.fn();
+    const cleanup = initSockets({
+      events: ['timers'],
+      setState: vi.fn(),
+      onReconnect,
+    });
+
+    const first = FakeWebSocket.instances[0];
+    first.open();
+    expect(onReconnect).not.toHaveBeenCalled();
+
+    first.close();
+    vi.advanceTimersByTime(1000);
+    const second = FakeWebSocket.instances[1];
+    second.open();
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+
+    cleanup();
+
+    const onReconnectAfterReset = vi.fn();
+    const cleanupSecond = initSockets({
+      events: ['timers'],
+      setState: vi.fn(),
+      onReconnect: onReconnectAfterReset,
+    });
+    const third = FakeWebSocket.instances[2];
+    third.open();
+    expect(onReconnectAfterReset).not.toHaveBeenCalled();
+    cleanupSecond();
+  });
+
+  test('invokes onReconnect when the initial WebSocket closes before ever opening', () => {
+    vi.useFakeTimers();
+    const onReconnect = vi.fn();
+    const cleanup = initSockets({
+      events: ['timers'],
+      setState: vi.fn(),
+      onReconnect,
+    });
+
+    const first = FakeWebSocket.instances[0];
+    first.close();
+    vi.advanceTimersByTime(1000);
+    const second = FakeWebSocket.instances[1];
+    second.open();
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+
+    cleanup();
+  });
 });

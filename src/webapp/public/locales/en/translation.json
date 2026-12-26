@@ -330,8 +330,10 @@
       "refresh": "Refresh Spotify status",
       "popup-blocked": "Allow pop-ups to connect the Spotify account.",
       "receiver-expired": "The Spotify Soloist receiver build has expired (exit status 10). Update it by running: installation/components/install_soloist.sh && systemctl --user restart soloist",
+      "poll-timeout": "Spotify sign-in timed out. Please try connecting again.",
       "paste": {
         "title": "Finish connecting Spotify",
+        "reopen": "Paste redirect address",
         "intro": "Spotify opened in a new window. Complete these steps there:",
         "step-sign-in": "Sign in to Spotify and select Agree.",
         "step-unreachable": "Your browser then shows a page that cannot be reached. That is expected.",

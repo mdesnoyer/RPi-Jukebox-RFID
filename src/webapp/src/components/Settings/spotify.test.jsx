@@ -1,4 +1,6 @@
 import {
+  act,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -58,6 +60,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -173,4 +176,119 @@ test('reminds to pair the receiver when the redirect reached the Phoniebox', asy
   );
   expect(pairing).toHaveTextContent('settings.spotify.pair.step-device:Living Room');
   expect(popup.close).toHaveBeenCalled();
+});
+
+test('allows reopening the paste dialog for loopback redirect URIs after remount', async () => {
+  const user = userEvent.setup();
+  getSpotifyStatus.mockResolvedValue(spotifyStatus());
+  completeSpotifyAuthorization.mockResolvedValue(spotifyStatus({ connected: true }));
+
+  render(<SettingsSpotify />);
+  const reopen = await screen.findByRole('button', { name: 'settings.spotify.paste.reopen' });
+  await user.click(reopen);
+
+  expect(await screen.findByRole('dialog', { name: 'settings.spotify.paste.title' })).toBeVisible();
+  expect(startSpotifyAuthorization).not.toHaveBeenCalled();
+});
+
+test('guards status polling against overlapping requests and stops after timeout', async () => {
+  vi.useFakeTimers();
+  let resolveSlowPoll;
+  getSpotifyStatus
+    .mockResolvedValueOnce(spotifyStatus({ redirect_uri: 'https://phoniebox.example/api/v1/spotify/oauth/callback' }))
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveSlowPoll = resolve; }))
+    .mockResolvedValue(spotifyStatus({ redirect_uri: 'https://phoniebox.example/api/v1/spotify/oauth/callback' }));
+
+  render(<SettingsSpotify />);
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'settings.spotify.connect' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(getSpotifyStatus).toHaveBeenCalledTimes(1);
+
+  // First tick starts the slow poll; multiple subsequent ticks must not overlap.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1500);
+    await vi.advanceTimersByTimeAsync(4500);
+  });
+  expect(getSpotifyStatus).toHaveBeenCalledTimes(2);
+
+  // Finish the slow poll, then advance past the 10-minute expiration window.
+  await act(async () => {
+    resolveSlowPoll(spotifyStatus({ redirect_uri: 'https://phoniebox.example/api/v1/spotify/oauth/callback' }));
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000 + 3000);
+  });
+  const countAfterTimeout = getSpotifyStatus.mock.calls.length;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(15000);
+  });
+  expect(getSpotifyStatus).toHaveBeenCalledTimes(countAfterTimeout);
+  expect(screen.getByRole('alert')).toHaveTextContent('settings.spotify.poll-timeout');
+});
+
+test('keeps valid Spotify status and Disconnect action when library fetch fails', async () => {
+  getSpotifyStatus.mockResolvedValueOnce(spotifyStatus({ connected: true }));
+  getSpotifyLibrary.mockRejectedValueOnce(new Error('Could not read Spotify state'));
+
+  render(<SettingsSpotify />);
+
+  expect(await screen.findByText(/Could not read Spotify state/)).toBeInTheDocument();
+  expect(screen.getByText('settings.spotify.states.connected')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'settings.spotify.disconnect' })).toBeInTheDocument();
+  expect(screen.queryByRole('group', { name: 'settings.spotify.library.mode' })).not.toBeInTheDocument();
+});
+
+test('times out polling, re-enables Connect, and ignores a late resolution when a poll hangs', async () => {
+  vi.useFakeTimers();
+  let resolveHung;
+  const direct = spotifyStatus({
+    redirect_uri: 'https://phoniebox.example/api/v1/spotify/oauth/callback',
+  });
+  getSpotifyStatus
+    .mockResolvedValueOnce(direct)
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveHung = resolve; }));
+
+  render(<SettingsSpotify />);
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'settings.spotify.connect' }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2000);
+  });
+  expect(getSpotifyStatus).toHaveBeenCalledTimes(2);
+  const pollSignal = getSpotifyStatus.mock.calls[1][0]?.signal;
+
+  await act(async () => {
+    vi.setSystemTime(Date.now() + 10 * 60 * 1000 + 2000);
+    await vi.advanceTimersByTimeAsync(2000);
+  });
+
+  expect(screen.getByRole('alert')).toHaveTextContent('settings.spotify.poll-timeout');
+  expect(screen.getByRole('button', { name: 'settings.spotify.connect' })).toBeEnabled();
+  expect(pollSignal?.aborted).toBe(true);
+
+  // Interval must not fire further polls, and a late resolution from the hung request is ignored.
+  await act(async () => {
+    resolveHung(spotifyStatus({ ...direct, connected: true }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(10000);
+  });
+  expect(getSpotifyStatus).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole('alert')).toHaveTextContent('settings.spotify.poll-timeout');
+  expect(screen.queryByRole('dialog', { name: 'settings.spotify.pair.title' })).not.toBeInTheDocument();
 });
