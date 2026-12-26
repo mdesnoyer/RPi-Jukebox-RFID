@@ -76,14 +76,20 @@ def play(filename):
     and take our changes with the threaded approach.
     """
     global factory
+    is_muted = bool(plugin.call_ignore_errors('volume', 'ctrl', 'get_mute'))
+    active_volume = plugin.call_ignore_errors('volume', 'ctrl', 'get_volume')
+    if is_muted or active_volume == 0:
+        logger.debug("Skipping jingle '%s' while muted or at volume 0.", filename)
+        return
+
     jingle_volume = cfg.getn('jingle', 'volume', default=None)
-    active_volume = None
     if jingle_volume is not None:
-        active_volume = plugin.call_ignore_errors('volume', 'ctrl', 'get_volume')
         plugin.call_ignore_errors('volume', 'ctrl', 'set_volume', args=[jingle_volume])
-    factory.auto(filename).play(filename)
-    if jingle_volume is not None:
-        plugin.call_ignore_errors('volume', 'ctrl', 'set_volume', args=[active_volume])
+    try:
+        factory.auto(filename).play(filename)
+    finally:
+        if jingle_volume is not None and active_volume is not None:
+            plugin.call_ignore_errors('volume', 'ctrl', 'set_volume', args=[active_volume])
 
 
 @plugin.register
