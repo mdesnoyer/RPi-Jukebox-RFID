@@ -87,3 +87,71 @@ printf '%b\n' "$FIN_MESSAGE"
     assert 'systemctl --user stop jukebox-daemon' in result.stdout
     assert ('/home/pi/RPi-Jukebox-RFID/installation/components/setup_rfid_reader.sh '
             '--reader generic_usb') in result.stdout
+
+
+def test_autohotspot_escapes_credentials_hides_password_from_log_and_restricts_mode(tmp_path):
+    target = tmp_path / 'autohotspot'
+    service = tmp_path / 'autohotspot.service'
+    timer = tmp_path / 'autohotspot.timer'
+    interfaces = tmp_path / 'interfaces'
+    interfaces.write_text('')
+    marker = tmp_path / 'pwned'
+    ssid = f"Kid's|Box&\\[1]\\$({marker})"
+    password = f"p'a;touch {marker};|&\\x[0]"
+
+    code = f'''
+log() {{ printf 'LOG: %s\\n' "$1"; }}
+print_verify_installation() {{ :; }}
+config_file_backup() {{ :; }}
+verify_apt_packages() {{ :; }}
+verify_service_enablement() {{ :; }}
+verify_files_exists() {{ test -f "$1" || exit_on_error "missing $1"; }}
+verify_file_contains_string() {{
+    log "  Verify '$1' found in '$2'"
+    grep -iwq "$1" "$2" || exit_on_error "missing $1"
+}}
+_get_last_ip_segment() {{ printf '10.0.0'; }}
+systemctl() {{ :; }}
+sudo() {{
+    if [[ "$1" == "chown" ]]; then return 0; fi
+    "$@"
+}}
+INSTALLATION_PATH="{ROOT}"
+AUTOHOTSPOT_NETWORKMANAGER_RESOURCES_PATH="{ROOT}/resources/autohotspot/NetworkManager"
+AUTOHOTSPOT_NETWORKMANAGER_CONNECTIONS_PATH="{tmp_path}/nm"
+AUTOHOTSPOT_INTERFACES_CONF_FILE="{interfaces}"
+AUTOHOTSPOT_TARGET_PATH="{target}"
+AUTOHOTSPOT_SERVICE_PATH="{service}"
+AUTOHOTSPOT_TIMER_PATH="{timer}"
+AUTOHOTSPOT_SERVICE="autohotspot.service"
+AUTOHOTSPOT_TIMER="autohotspot.timer"
+AUTOHOTSPOT_PROFILE="Phoniebox"
+AUTOHOTSPOT_IP="10.0.0.5"
+WIFI_INTERFACE="wlan0"
+export AUTOHOTSPOT_SSID AUTOHOTSPOT_PASSWORD
+_install_autohotspot_NetworkManager
+_autohotspot_check_NetworkManager
+'''
+    result = run(
+        'setup_autohotspot_NetworkManager.sh',
+        code,
+        tmp_path,
+        env={'AUTOHOTSPOT_SSID': ssid, 'AUTOHOTSPOT_PASSWORD': password},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert password not in result.stdout
+    assert oct(target.stat().st_mode & 0o777) == oct(0o700)
+
+    # Sourcing only the assignment block must recover the exact literal credentials without executing anything.
+    extracted = '\n'.join(
+        line for line in target.read_text().splitlines()
+        if line.startswith(('ap_ssid=', 'ap_pw='))
+    )
+    eval_res = subprocess.run(
+        ['bash', '-c', f'{extracted}\nprintf "%s\\0%s" "$ap_ssid" "$ap_pw"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert eval_res.stdout == f'{ssid}\0{password}'
+    assert not marker.exists()
