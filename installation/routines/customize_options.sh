@@ -164,7 +164,7 @@ The installer adds the matching driver to the boot configuration." \
   esac
   if [[ "$AUDIO_OUTPUT" == "bluetooth" ]]; then
     DISABLE_BLUETOOTH=false
-  else
+  elif [[ "${INTERVIEW_EDITING:-false}" != "true" && "${_BLUETOOTH_ENABLED_IN_EXTRAS:-false}" != "true" ]]; then
     DISABLE_BLUETOOTH=true
   fi
 
@@ -382,7 +382,12 @@ _step_extras() {
     ui_selected kiosk && ENABLE_KIOSK_MODE=true
     ui_selected spotify && SETUP_SPOTIFY=true
     ui_selected samba && ENABLE_SAMBA=true
-    ui_selected bluetooth && DISABLE_BLUETOOTH=false
+    if ui_selected bluetooth; then
+      DISABLE_BLUETOOTH=false
+      _BLUETOOTH_ENABLED_IN_EXTRAS=true
+    else
+      _BLUETOOTH_ENABLED_IN_EXTRAS=false
+    fi
     ui_selected update && UPDATE_RASPI_OS=true
 
     if [[ "$ENABLE_KIOSK_MODE" == "true" && "$ENABLE_WEBAPP" != "true" ]]; then
@@ -533,8 +538,9 @@ _complete_answers() {
 }
 
 _configure_webapp_bundle_download() {
-  # Let's detect if we are on the official release branch
-  if [[ "$GIT_BRANCH" != "${GIT_BRANCH_RELEASE}" && "$GIT_BRANCH" != "${GIT_BRANCH_DEVELOP}" ]] || [[ "$GIT_USER" != "$GIT_UPSTREAM_USER" ]] || [[ "$CI_RUNNING" == "true" ]] ; then
+  # Only the official release branch defaults to release-only bundles;
+  # development branches (including future3/develop) use webapp-development bundles.
+  if [[ "$GIT_BRANCH" != "${GIT_BRANCH_RELEASE}" ]] || [[ "$GIT_USER" != "$GIT_UPSTREAM_USER" ]] || [[ "$CI_RUNNING" == "true" ]] ; then
     # Development branches use their commit-addressed development bundle.
     if [[ "$ENABLE_WEBAPP_PROD_DOWNLOAD" == "release-only" ]]; then
       ENABLE_WEBAPP_PROD_DOWNLOAD=true

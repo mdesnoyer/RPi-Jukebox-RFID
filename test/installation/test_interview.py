@@ -256,3 +256,20 @@ def test_small_terminal_stops_before_installing(run_installer, dialogs, tmp_path
     assert 'The terminal is too small (60x18)' in result.stdout
     assert not download.exists()
     assert dialogs.calls() == []
+
+
+def test_re_editing_audio_from_review_preserves_bluetooth_selected_in_extras(run_installer, dialogs):
+    answers = interview(
+        run_installer, dialogs,
+        (0, 'custom'),
+        (0, 'onboard'),
+        (0, 'none'),
+        (0, ''),
+        (0, 'webapp\\nbluetooth'),
+        (0, 'Audio'),
+        (0, 'usb'),
+        (0, 'Install'),
+    )
+
+    assert answers['DISABLE_ONBOARD_AUDIO'] == 'true'
+    assert answers['DISABLE_BLUETOOTH'] == 'false'

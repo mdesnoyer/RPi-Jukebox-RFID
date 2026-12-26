@@ -228,3 +228,29 @@ printf '%s\n' "${APT_PACKAGES[@]}"
     assert not {'cargo', 'libpulse-dev', 'libssl-dev', 'pkg-config'} & set(
         packages
     )
+
+
+def test_spotify_configure_skips_interactive_soloist_key_prompt(tmp_path):
+    components = tmp_path / 'installation/components'
+    components.mkdir(parents=True)
+    log_file = tmp_path / 'setup-soloist-args'
+    setup_script = components / 'setup_soloist_service.sh'
+    setup_script.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{log_file}"\n')
+    setup_script.chmod(0o755)
+    harness = f'''
+source "{SETUP}"
+print_lc() {{ :; }}
+exit_on_error() {{ printf 'ERROR: %s\\n' "$1"; exit 1; }}
+python() {{ :; }}
+_spotify_store_api_key() {{ :; }}
+_spotify_append_finish_message() {{ :; }}
+INSTALLATION_PATH="{tmp_path}"
+SETTINGS_PATH="{tmp_path}"
+SPOTIFY_CLIENT_ID="0123456789abcdef0123456789abcdef"
+SPOTIFY_REDIRECT_URI="{DEFAULT_REDIRECT_URI}"
+SPOTIFY_DEVICE_NAME="Kids Room"
+_spotify_configure
+'''
+    res = subprocess.run(['bash', '-c', harness], capture_output=True, text=True, check=True)
+    assert res.returncode == 0
+    assert log_file.read_text().splitlines() == ['--skip-key-prompt', 'Kids Room']

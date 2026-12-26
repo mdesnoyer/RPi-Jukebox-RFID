@@ -127,6 +127,15 @@ _run_setup_jukebox_webapp() {
             local git_head_hash
             git_head_hash=$(git -C "${INSTALLATION_PATH}" rev-parse --verify --quiet HEAD) \
               || exit_on_error "Could not determine the installed commit"
+            if [[ "$ENABLE_WEBAPP_PROD_DOWNLOAD" == "release-only" ]]; then
+                local jukebox_version
+                jukebox_version=$(python "${INSTALLATION_PATH}/src/jukebox/jukebox/version.py" 2>/dev/null || printf 'unknown')
+                exit_on_error "No pre-built release Web App bundle found for commit ${git_head_hash} under tag v${jukebox_version}.
+Release-only mode (ENABLE_WEBAPP_PROD_DOWNLOAD=release-only) only downloads bundles published by 'Bundle Web App and Release v3':
+https://github.com/${GIT_USER}/${GIT_REPO_NAME}/actions/workflows/bundle_webapp_and_release_v3.yml
+To use a commit-addressed development bundle from 'Test Build Web App v3' (tag ${WEBAPP_DEVELOPMENT_RELEASE_TAG}),
+rerun with ENABLE_WEBAPP_PROD_DOWNLOAD=true, or provide a bundle via WEBAPP_BUNDLE_FILE."
+            fi
             exit_on_error "No pre-built Web App bundle found for commit ${git_head_hash}.
 Enable 'Test Build Web App v3' and grant Actions read/write permissions in the source repository:
 https://github.com/${GIT_USER}/${GIT_REPO_NAME}/actions/workflows/test_build_webapp_v3.yml

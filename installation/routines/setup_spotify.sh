@@ -95,7 +95,7 @@ _spotify_configure() {
     --device-name "${SPOTIFY_DEVICE_NAME}" \
     || exit_on_error "Failed to configure the Spotify player."
 
-  "${INSTALLATION_PATH}/installation/components/setup_soloist_service.sh" "${SPOTIFY_DEVICE_NAME}" \
+  "${INSTALLATION_PATH}/installation/components/setup_soloist_service.sh" --skip-key-prompt "${SPOTIFY_DEVICE_NAME}" < /dev/null \
     || exit_on_error "Failed to install the Spotify Soloist receiver."
 
   _spotify_store_api_key
