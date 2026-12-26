@@ -203,7 +203,7 @@ class ReaderRunner(threading.Thread):
                                     # Only activate removal action if ignore_same_id_delay is False
                                     # Reason: There is no use case for a card with fast-repeat action (e.g. volume incr)
                                     # and common card removal action. Disallow that to card config a little easier
-                                    valid_for_removal_action = not card_entry.get('ignore_card_removal_action', False)
+                                    valid_for_removal_action = not card_action.get('ignore_card_removal_action', False)
                                     if valid_for_removal_action:
                                         self._timer_thread.trigger.set()
 
