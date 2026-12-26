@@ -155,3 +155,37 @@ _autohotspot_check_NetworkManager
     )
     assert eval_res.stdout == f'{ssid}\0{password}'
     assert not marker.exists()
+
+
+def test_webapp_bundle_download_allows_dev_bundles_on_develop_and_gives_accurate_error(tmp_path):
+    code = '''
+GIT_BRANCH="future3/develop"
+GIT_BRANCH_RELEASE="future3/main"
+GIT_BRANCH_DEVELOP="future3/develop"
+GIT_USER="MiczFlor"
+GIT_UPSTREAM_USER="MiczFlor"
+CI_RUNNING="false"
+ENABLE_WEBAPP_PROD_DOWNLOAD="release-only"
+_configure_webapp_bundle_download
+printf 'MODE=%s\\n' "$ENABLE_WEBAPP_PROD_DOWNLOAD"
+'''
+    res = run('customize_options.sh', code, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert 'MODE=true' in res.stdout
+
+    stub_commit = '0123456789abcdef0123456789abcdef01234567'
+    err_code = f'''
+INSTALLATION_PATH="{ROOT}"
+ENABLE_WEBAPP_PROD_DOWNLOAD="release-only"
+GIT_USER="MiczFlor"
+GIT_REPO_NAME="RPi-Jukebox-RFID"
+_jukebox_webapp_download() {{ return 1; }}
+git() {{ printf '{stub_commit}\\n'; }}
+python() {{ python3 "$@"; }}
+_run_setup_jukebox_webapp
+'''
+    err_res = run('setup_jukebox_webapp.sh', err_code, tmp_path)
+    assert err_res.returncode == 1
+    assert stub_commit in err_res.stdout
+    assert 'release-only' in err_res.stdout or 'ENABLE_WEBAPP_PROD_DOWNLOAD=true' in err_res.stdout
+    assert 'bundle_webapp_and_release_v3.yml' in err_res.stdout
