@@ -167,3 +167,22 @@ echo 'new fixture' > "$3/credentials/api_key"
         assert key.read_text().strip() == 'new fixture'
     else:
         assert not key.exists()
+
+
+def test_setup_soloist_service_skip_key_prompt_does_not_prompt_on_legacy_migration(tmp_path, commands):
+    components = tmp_path / 'installation/components'
+    components.mkdir(parents=True)
+    setup = components / 'setup_soloist_service.sh'
+    shutil.copy(COMPONENTS / setup.name, setup)
+    script(components / 'install_soloist.sh', ':')
+    shutil.copytree(ROOT / 'resources/default-services', tmp_path / 'resources/default-services')
+    (tmp_path / 'librespot.service').write_text('[Unit]\nDescription=Phoniebox Spotify Connect receiver\n')
+    script(commands / 'systemctl', '''
+if [ "$2" = show ]; then echo "$HOME/librespot.service"; fi
+''')
+    binary = tmp_path / BINARY
+    binary.parent.mkdir(parents=True)
+    script(binary, 'echo "SHOULD NOT RUN setup-api-key" >&2; exit 99')
+
+    result = run(setup, commands, '--skip-key-prompt', 'Living Room')
+    assert result.returncode == 0, result.stdout + result.stderr
