@@ -29,6 +29,7 @@ class SpotifyPlayer:
         self.device_name = service.device_name
         self._active = False
         self._device_id = None
+        self._last_playback_body = None
         self._status = self._empty_status()
         self._lock = threading.RLock()
         self._clock = clock
@@ -58,37 +59,41 @@ class SpotifyPlayer:
         self._poll_status()
 
     def stop(self):
-        if not self.service.oauth.connected:
-            return
-        if not self._device_id:
-            return
-        try:
-            self.api.put('/me/player/pause', params=self._device_params())
-        except SpotifyError as error:
-            if error.status not in (404, 403):
-                raise
-        self._status = self._empty_status()
+        with self._lock:
+            device_id = self._device_id
+        if self.service.oauth.connected and device_id:
+            try:
+                self.api.put('/me/player/pause', params={'device_id': device_id})
+            except SpotifyError as error:
+                if error.status == 404:
+                    with self._lock:
+                        if self._device_id == device_id:
+                            self._device_id = None
+                elif error.status != 403:
+                    logger.warning('Could not pause Spotify during stop: %s', error)
+        with self._lock:
+            self._status = self._empty_status()
         self._publish_status()
 
     def pause(self, state=1):
         if int(state):
-            self.api.put('/me/player/pause', params=self._device_params())
+            self.api.put('/me/player/pause', params=self._require_device_params())
         else:
             self.play()
         self._poll_status()
 
     def prev(self):
-        self.api.post('/me/player/previous', params=self._device_params())
+        self.api.post('/me/player/previous', params=self._require_device_params())
         self._poll_status()
 
     def next(self):
-        self.api.post('/me/player/next', params=self._device_params())
+        self.api.post('/me/player/next', params=self._require_device_params())
         self._poll_status()
 
     def seek(self, new_time):
         self.api.put(
             '/me/player/seek',
-            params={**self._device_params(), 'position_ms': int(float(new_time) * 1000)},
+            params={**self._require_device_params(), 'position_ms': int(float(new_time) * 1000)},
         )
         self._poll_status()
 
@@ -98,22 +103,36 @@ class SpotifyPlayer:
     def replay(self):
         return self.seek(0)
 
+    def has_last_playback(self):
+        with self._lock:
+            return self._last_playback_body is not None
+
     def toggle(self):
-        if self._status.get('state') == 'play':
+        with self._lock:
+            state = self._status.get('state')
+            last_body = self._last_playback_body
+        if state == 'play':
             return self.pause(1)
+        if state == 'stop' and last_body is not None:
+            self._start_playback(last_body)
+            self._poll_status()
+            return None
         return self.play()
 
     def replay_if_stopped(self):
-        if self._status.get('state') == 'stop':
-            return self.replay()
-        return self.play()
+        with self._lock:
+            state = self._status.get('state')
+            last_body = self._last_playback_body
+        if state == 'stop':
+            self._start_playback(last_body)
+            self._poll_status()
 
     def shuffle(self, option='toggle'):
         current = self._status.get('random') == '1'
         enabled = not current if option == 'toggle' else option == 'enable'
         self.api.put(
             '/me/player/shuffle',
-            params={**self._device_params(), 'state': str(enabled).lower()},
+            params={**self._require_device_params(), 'state': str(enabled).lower()},
         )
         self._poll_status()
 
@@ -121,7 +140,12 @@ class SpotifyPlayer:
         current = self._status.get('repeat') == '1'
         single = self._status.get('single') == '1'
         if option == 'toggle':
-            state = 'context' if not current and not single else ('track' if current else 'off')
+            if not current:
+                state = 'context'
+            elif not single:
+                state = 'track'
+            else:
+                state = 'off'
         elif option in ('toggle_repeat', 'enable_repeat'):
             state = 'off' if current else 'context'
         elif option in ('toggle_repeat_single', 'enable_repeat_single'):
@@ -130,7 +154,7 @@ class SpotifyPlayer:
             state = 'off'
         self.api.put(
             '/me/player/repeat',
-            params={**self._device_params(), 'state': state},
+            params={**self._require_device_params(), 'state': state},
         )
         self._poll_status()
 
@@ -248,9 +272,13 @@ class SpotifyPlayer:
                 params={'device_id': device_id},
                 json_body=body,
             )
+        if body is not None:
+            with self._lock:
+                self._last_playback_body = body
 
-    def _ensure_device(self):
-        devices = self.api.get('/me/player/devices').get('devices', [])
+    def _ensure_device(self, *, transfer=True):
+        payload = self.api.get('/me/player/devices') or {}
+        devices = payload.get('devices') or []
         matching = next(
             (device for device in devices if device.get('name') == self.device_name),
             None,
@@ -261,17 +289,27 @@ class SpotifyPlayer:
                 'Start Spotify Soloist and connect to it once from a Spotify app.',
                 code='spotify_device_unavailable',
             )
-        self._device_id = matching['id']
-        transferred = not matching.get('is_active')
+        with self._lock:
+            self._device_id = matching['id']
+            device_id = self._device_id
+        transferred = transfer and not matching.get('is_active')
         if transferred:
             self.api.put(
                 '/me/player',
-                json_body={'device_ids': [self._device_id], 'play': False},
+                json_body={'device_ids': [device_id], 'play': False},
             )
-        return self._device_id, transferred
+        return device_id, transferred
 
     def _device_params(self):
-        return {'device_id': self._device_id} if self._device_id else None
+        with self._lock:
+            return {'device_id': self._device_id} if self._device_id else {}
+
+    def _require_device_params(self):
+        params = self._device_params()
+        if params:
+            return params
+        device_id, _ = self._ensure_device(transfer=False)
+        return {'device_id': device_id}
 
     def _poll_status_tick(self):
         """Timer callback: poll on every tick while playing, then back off and sleep."""
@@ -358,7 +396,7 @@ class SpotifyPlayer:
             'elapsed': str(float(playback.get('progress_ms') or 0) / 1000),
             'duration': str(float(track.get('duration_ms') or 0) / 1000),
             'random': '1' if playback.get('shuffle_state') else '0',
-            'repeat': '1' if repeat_state == 'context' else '0',
+            'repeat': '1' if repeat_state in ('context', 'track') else '0',
             'single': '1' if repeat_state == 'track' else '0',
             'provider': 'spotify',
             'cover_url': _first_image(album.get('images')),
