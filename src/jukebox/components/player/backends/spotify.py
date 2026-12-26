@@ -12,8 +12,9 @@ from ..spotify import SpotifyCatalog, SpotifyError, _first_image
 
 logger = logging.getLogger('jb.player.spotify')
 TRANSFER_RETRY_DELAY = 0.5
-# Without playback, slow the status poll down and then stop it: an always-on
-# poller exhausts the Spotify Web API rate limit within a night.
+# Without playback, slow the status poll down to IDLE_POLL_INTERVAL_SECONDS
+# (honoring 429 Retry-After cooldowns) so external Spotify Connect playback and
+# recovery from outages are still detected without exhausting the Web API limit.
 IDLE_AFTER_SECONDS = 120
 IDLE_POLL_INTERVAL_SECONDS = 60
 SLEEP_AFTER_SECONDS = 600
@@ -22,11 +23,12 @@ SLEEP_AFTER_SECONDS = 600
 class SpotifyPlayer:
     """Control a configured Spotify Soloist receiver through the Web API."""
 
-    def __init__(self, service, poll_interval=1.0, clock=time.monotonic):
+    def __init__(self, service, poll_interval=1.0, clock=time.monotonic, on_external_playback=None):
         self.service = service
         self.api = service.api
         self.catalog = service.catalog
         self.device_name = service.device_name
+        self._on_external_playback = on_external_playback
         self._active = False
         self._device_id = None
         self._status = self._empty_status()
@@ -35,6 +37,9 @@ class SpotifyPlayer:
         self._last_activity = clock()
         self._last_poll = None
         self._sleeping = False
+        self._poll_seq = 0
+        self._applied_seq = 0
+        self._published_seq = 0
         self._status_timer = multitimer.GenericEndlessTimerClass(
             'spotify.timer_status',
             poll_interval,
@@ -43,10 +48,20 @@ class SpotifyPlayer:
         self._status_timer.start()
 
     def set_active(self, active):
+        should_trigger = False
         with self._lock:
+            was_active = self._active
             self._active = active
+            if active:
+                self._last_activity = self._clock()
+                self._sleeping = False
+                should_trigger = not was_active and self._status.get('state') != 'play'
         if active:
-            self._poll_status()
+            self._publish_status()
+            if should_trigger:
+                trigger = getattr(self._status_timer, 'trigger', None)
+                if callable(trigger):
+                    trigger()
 
     def get_player_type_and_version(self):
         return 'Spotify Web API with Spotify Soloist'
@@ -67,7 +82,10 @@ class SpotifyPlayer:
         except SpotifyError as error:
             if error.status not in (404, 403):
                 raise
-        self._status = self._empty_status()
+        with self._lock:
+            self._poll_seq += 1
+            self._applied_seq = self._poll_seq
+            self._status = self._empty_status()
         self._publish_status()
 
     def pause(self, state=1):
@@ -171,10 +189,13 @@ class SpotifyPlayer:
         return songs[0].get('cover_url') if songs else None
 
     def playerstatus(self):
-        return self._status
+        with self._lock:
+            return dict(self._status)
 
     def playlistinfo(self):
-        return [self._status] if self._status.get('songid') else []
+        with self._lock:
+            status = dict(self._status)
+        return [status] if status.get('songid') else []
 
     def list_albums(self):
         return self.catalog.list_albums()
@@ -278,24 +299,50 @@ class SpotifyPlayer:
     def _device_params(self):
         return {'device_id': self._device_id} if self._device_id else None
 
+    def _enter_sleep_locked(self, now, idle_for):
+        self._sleeping = True
+        self._last_poll = now
+        logger.info(
+            'Spotify idle for %d s; keeping slow status polling every %d s',
+            int(idle_for),
+            IDLE_POLL_INTERVAL_SECONDS,
+        )
+        if self._status.get('state') != 'play':
+            return None
+        self._poll_seq += 1
+        self._applied_seq = self._poll_seq
+        self._status = self._empty_status()
+        return dict(self._status)
+
+    def _should_wait_slow_poll_locked(self, now):
+        return (
+            self._last_poll is not None
+            and now - self._last_poll < IDLE_POLL_INTERVAL_SECONDS
+        )
+
     def _poll_status_tick(self):
-        """Timer callback: poll on every tick while playing, then back off and sleep."""
+        """Timer callback: poll quickly while playing, then slow down when idle."""
+        stale_status = None
+        allow_inactive = False
+        should_poll = True
         with self._lock:
+            if not self.service.oauth.connected:
+                return
             now = self._clock()
-            idle_for = now - self._last_activity
-            if idle_for >= SLEEP_AFTER_SECONDS:
-                if not self._sleeping:
-                    self._sleeping = True
-                    if self._active:
-                        logger.info(
-                            'Spotify idle for %d s; status polling paused until the next command',
-                            int(idle_for),
-                        )
-                return
-            if (idle_for >= IDLE_AFTER_SECONDS and self._last_poll is not None
-                    and now - self._last_poll < IDLE_POLL_INTERVAL_SECONDS):
-                return
-        self._refresh_status()
+            if not self._active:
+                allow_inactive = True
+                should_poll = not self._should_wait_slow_poll_locked(now)
+            else:
+                idle_for = now - self._last_activity
+                if idle_for >= SLEEP_AFTER_SECONDS and not self._sleeping:
+                    stale_status = self._enter_sleep_locked(now, idle_for)
+                    should_poll = False
+                elif idle_for >= IDLE_AFTER_SECONDS:
+                    should_poll = not self._should_wait_slow_poll_locked(now)
+        if stale_status is not None:
+            publishing.get_publisher().send('playerstatus', stale_status)
+        if should_poll:
+            self._refresh_status(allow_inactive=allow_inactive)
 
     def _poll_status(self):
         """Refresh status after a command; commands count as activity and wake the poller."""
@@ -304,30 +351,62 @@ class SpotifyPlayer:
             self._sleeping = False
         self._refresh_status()
 
-    def _refresh_status(self):
+    def _apply_polled_playback(self, seq, playback):
+        device = playback.get('device') if isinstance(playback, dict) else None
+        device = device if isinstance(device, dict) else {}
+        is_this_device = device.get('name') == self.device_name
+        next_status = self._normalize_status(playback) if is_this_device else self._empty_status()
+        status_to_publish = None
+        notify_external = False
         with self._lock:
-            if not self._active or not self.service.oauth.connected:
+            if seq < self._applied_seq:
+                return None, False
+            self._applied_seq = seq
+            if is_this_device:
+                self._device_id = device.get('id')
+            self._status = next_status
+            if next_status.get('state') == 'play':
+                self._last_activity = self._clock()
+                self._sleeping = False
+                if not self._active:
+                    notify_external = True
+            if self._active:
+                self._published_seq = max(self._published_seq, seq)
+                status_to_publish = dict(self._status)
+        return status_to_publish, notify_external
+
+    def _refresh_status(self, *, allow_inactive=False):
+        with self._lock:
+            if (not self._active and not allow_inactive) or not self.service.oauth.connected:
                 return
             self._last_poll = self._clock()
+            self._poll_seq += 1
+            seq = self._poll_seq
         try:
             playback = self.api.get('/me/player')
-            device = (playback or {}).get('device') or {}
-            if device.get('name') == self.device_name:
-                self._device_id = device.get('id')
-                self._status = self._normalize_status(playback)
-            else:
-                self._status = self._empty_status()
-            if self._status.get('state') == 'play':
+            status_to_publish, notify_external = self._apply_polled_playback(seq, playback)
+            if notify_external and self._on_external_playback is not None:
+                self._on_external_playback()
                 with self._lock:
-                    self._last_activity = self._clock()
-            self._publish_status()
+                    should_publish = self._active and self._published_seq < seq
+                if should_publish:
+                    self._publish_status()
+            elif status_to_publish is not None:
+                publishing.get_publisher().send('playerstatus', status_to_publish)
         except SpotifyError as error:
             logger.warning('Could not update Spotify playback status: %s', error)
+        except Exception:
+            logger.exception('Unexpected error updating Spotify playback status')
 
     def _publish_status(self):
         with self._lock:
             if self._active:
-                publishing.get_publisher().send('playerstatus', self._status)
+                self._published_seq = max(self._published_seq, self._applied_seq)
+                status = dict(self._status)
+            else:
+                status = None
+        if status is not None:
+            publishing.get_publisher().send('playerstatus', status)
 
     @staticmethod
     def _empty_status():
@@ -343,10 +422,11 @@ class SpotifyPlayer:
 
     @classmethod
     def _normalize_status(cls, playback):
-        if not playback or not playback.get('item'):
+        if not isinstance(playback, dict) or not isinstance(playback.get('item'), dict):
             return cls._empty_status()
         track = playback['item']
-        album = track.get('album') or {}
+        album = track.get('album') if isinstance(track.get('album'), dict) else {}
+        artists = track.get('artists') or []
         repeat_state = playback.get('repeat_state')
         return {
             'state': 'play' if playback.get('is_playing') else 'pause',
@@ -355,8 +435,8 @@ class SpotifyPlayer:
             'title': track.get('name') or '',
             'artist': ', '.join(
                 artist.get('name', '')
-                for artist in track.get('artists', [])
-                if artist.get('name')
+                for artist in artists
+                if isinstance(artist, dict) and artist.get('name')
             ),
             'album': album.get('name') or '',
             'file': track.get('uri'),

@@ -1,5 +1,6 @@
 import json
 import stat
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlparse
@@ -673,11 +674,12 @@ def test_status_polling_backs_off_and_sleeps_when_idle(monkeypatch):
     assert tick_at(150) == 3
     assert tick_at(190) == 4
     assert tick_at(600) == 4
-    assert tick_at(900) == 4
+    assert tick_at(650) == 4
+    assert tick_at(660) == 5
 
     player.pause(1)
-    assert _status_polls(api) == 5
-    assert tick_at(905) == 6
+    assert _status_polls(api) == 6
+    assert tick_at(665) == 7
 
 
 def test_status_polling_continues_while_playing(monkeypatch):
@@ -732,3 +734,191 @@ def test_web_api_logs_hourly_request_count(caplog):
         api.get('/me/player')
 
     assert 'Spotify API: 3 requests in the last 60 min' in caplog.text
+
+
+def test_inactive_poller_detects_external_playback_and_activates_backend(monkeypatch):
+    now = [0]
+    api = PlayingPlaybackApi()
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    service = SimpleNamespace(
+        api=api,
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    local = SimpleNamespace(set_active=Mock(), stop=Mock(), playerstatus=lambda: {'state': 'stop'})
+    coordinator = PlayerCoordinator()
+    coordinator.register_backend('mpd', local)
+    player = SpotifyPlayer(
+        service,
+        poll_interval=5.0,
+        clock=lambda: now[0],
+        on_external_playback=lambda: coordinator.select_backend('spotify'),
+    )
+    coordinator.register_backend('spotify', player)
+    assert coordinator.get_active_backend() == 'mpd'
+
+    # While inactive, polling detects external playback on Phoniebox and switches backend.
+    now[0] = 60
+    player._poll_status_tick()
+
+    assert coordinator.get_active_backend() == 'spotify'
+    assert coordinator.playerstatus()['state'] == 'play'
+    local.stop.assert_called_once()
+
+
+def test_poller_clears_stale_playing_status_when_entering_sleep(monkeypatch):
+    now = [0]
+    published = []
+    monkeypatch.setattr(
+        spotify_backend.publishing,
+        'get_publisher',
+        lambda: SimpleNamespace(send=lambda topic, data: published.append((topic, dict(data)))),
+    )
+
+    class FailingApi(FakePlaybackApi):
+        def get(self, path, params=None):
+            if path == '/me/player':
+                raise SpotifyError('network down', status=503)
+            return super().get(path, params)
+
+    player = _idle_test_player(monkeypatch, FailingApi(), now)
+    player._status = {'state': 'play', 'provider': 'spotify'}
+
+    now[0] = 600
+    player._poll_status_tick()
+
+    assert player._sleeping is True
+    assert player.playerstatus()['state'] == 'stop'
+    assert published and published[-1] == ('playerstatus', player.playerstatus())
+
+
+def test_normalize_status_and_refresh_survive_null_artists_and_unexpected_errors(monkeypatch):
+    status = SpotifyPlayer._normalize_status({
+        'is_playing': True,
+        'item': {
+            'uri': 'spotify:track:1',
+            'name': 'Track',
+            'artists': None,
+            'album': None,
+        },
+    })
+    assert status['artist'] == ''
+    assert status['state'] == 'play'
+
+    now = [0]
+    api = SimpleNamespace(get=Mock(side_effect=RuntimeError('unexpected parse error')))
+    player = _idle_test_player(monkeypatch, api, now)
+    # Must not raise and kill the periodic MultiTimer thread.
+    player._refresh_status()
+
+
+def test_overlapping_polls_do_not_overwrite_newer_status(monkeypatch):
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    call_count = {'n': 0}
+
+    class RacingApi:
+        def get(self, path, params=None):
+            call_count['n'] += 1
+            if call_count['n'] == 1:
+                first_started.set()
+                assert release_first.wait(2)
+                return None
+            return {
+                'is_playing': True,
+                'device': {'id': 'device-id', 'name': 'Phoniebox'},
+                'item': {'uri': 'spotify:track:fresh', 'name': 'Fresh Song'},
+            }
+
+    service = SimpleNamespace(
+        api=RacingApi(),
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    player = SpotifyPlayer(service)
+    player._active = True
+
+    stale_thread = threading.Thread(target=player._refresh_status)
+    stale_thread.start()
+    assert first_started.wait(1)
+
+    player._poll_status()
+    assert player.playerstatus()['state'] == 'play'
+
+    release_first.set()
+    stale_thread.join(1)
+    assert player.playerstatus()['state'] == 'play'
+    assert player.playerstatus()['title'] == 'Fresh Song'
+
+
+def test_active_sleeping_poller_wakes_on_external_playback_or_recovery(monkeypatch):
+    now = [1000.0]
+    api = SimpleNamespace(get=Mock(return_value=None))
+    player = _idle_test_player(monkeypatch, api, now)
+    player._status = {'state': 'play', 'provider': 'spotify'}
+
+    now[0] += 601.0
+    player._poll_status_tick()
+    assert player._sleeping is True
+    assert player.playerstatus()['state'] == 'stop'
+    assert api.get.call_count == 0
+
+    now[0] += 60.0
+    api.get.return_value = {
+        'is_playing': True,
+        'device': {'id': 'device-id', 'name': 'Phoniebox'},
+        'item': {'uri': 'spotify:track:ext', 'name': 'External'},
+    }
+    player._poll_status_tick()
+    assert api.get.call_count == 1
+    assert player._sleeping is False
+    assert player.playerstatus()['state'] == 'play'
+    assert player.playerstatus()['title'] == 'External'
+
+
+def test_external_playback_publishes_status_without_redundant_poll(monkeypatch):
+    calls = [0]
+
+    def fake_get(path, params=None):
+        calls[0] += 1
+        if calls[0] == 1:
+            return {
+                'is_playing': True,
+                'device': {'id': 'device-id', 'name': 'Phoniebox'},
+                'item': {'uri': 'spotify:track:ext', 'name': 'External'},
+            }
+        raise SpotifyError('rate limited', status=429)
+
+    published = []
+    monkeypatch.setattr(spotify_backend.multitimer, 'GenericEndlessTimerClass', FakeTimer)
+    monkeypatch.setattr(
+        spotify_backend.publishing,
+        'get_publisher',
+        lambda: SimpleNamespace(send=lambda topic, data: published.append((topic, data))),
+    )
+    service = SimpleNamespace(
+        api=SimpleNamespace(get=fake_get),
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=SimpleNamespace(connected=True),
+    )
+    local = SimpleNamespace(set_active=Mock(), stop=Mock())
+    coordinator = PlayerCoordinator()
+    coordinator.register_backend('mpd', local)
+    player = SpotifyPlayer(
+        service,
+        poll_interval=3600.0,
+        on_external_playback=lambda: coordinator.select_backend('spotify'),
+    )
+    coordinator.register_backend('spotify', player)
+
+    player._poll_status_tick()
+
+    assert coordinator.get_active_backend() == 'spotify'
+    assert calls[0] == 1
+    assert len(published) == 1
+    assert published[0][0] == 'playerstatus'
+    assert published[0][1]['state'] == 'play'
