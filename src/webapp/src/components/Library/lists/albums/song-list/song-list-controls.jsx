@@ -1,6 +1,8 @@
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
+  Alert,
   Button,
   Grid,
   IconButton,
@@ -20,15 +22,28 @@ const SongListControls = ({
 }) => {
   const { t } = useTranslation();
   const command = 'play_album';
+  const [playError, setPlayError] = useState(null);
 
-  const playAlbum = () => (
-    request(command, {
+  useEffect(() => {
+    setPlayError(null);
+  }, [album, albumartist, contentUri, provider]);
+
+  const playAlbum = async () => {
+    setPlayError(null);
+    const { error } = await request(command, {
       albumartist,
       album,
       content_uri: contentUri,
       provider,
-    })
-  );
+    });
+    if (error) {
+      setPlayError(
+        typeof error === 'string'
+          ? error
+          : (error?.message || t('library.playback-error', { defaultValue: 'Could not start playback.' })),
+      );
+    }
+  };
 
   const registerAlbumToCard = () => (
     registerMusicToCard(command, {
@@ -66,6 +81,13 @@ const SongListControls = ({
               </Button>
         }
       </Grid>
+      {playError &&
+        <Grid size={12} sx={{ marginTop: 1 }}>
+          <Alert onClose={() => setPlayError(null)} severity="error">
+            {playError}
+          </Alert>
+        </Grid>
+      }
     </Grid>
   );
 };

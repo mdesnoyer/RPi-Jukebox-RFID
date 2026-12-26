@@ -21,17 +21,57 @@ const LibraryOverview = ({ musicFilter, sources }) => {
   const [items, setItems] = useState([]);
   const [error, setError] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
+  const providerKey = useMemo(
+    () => sources.map(({ id }) => id).filter(Boolean).join('\0'),
+    [sources],
+  );
 
   useEffect(() => {
-    const fetchItems = async () => {
-      setIsLoading(true);
-      const { result, error: requestError } = await request('libraryItems');
+    let isCurrent = true;
+    const providers = providerKey ? providerKey.split('\0') : [];
+    if (!providers.length) {
+      setItems([]);
+      setError(null);
       setIsLoading(false);
-      if (result) setItems(result.reduce(flatByAlbum, []));
-      if (requestError) setError(requestError);
+      return () => {
+        isCurrent = false;
+      };
+    }
+
+    setItems([]);
+    setError(null);
+    setIsLoading(true);
+    const itemsByProvider = {};
+    let remaining = providers.length;
+    let firstError = null;
+    let succeeded = false;
+
+    providers.forEach(async (provider) => {
+      const { result, error: requestError } = await request('libraryItems', { provider });
+      if (!isCurrent) return;
+      remaining -= 1;
+      if (result) {
+        succeeded = true;
+        itemsByProvider[provider] = result.reduce(flatByAlbum, []);
+        const combined = providers.flatMap((id) => itemsByProvider[id] || []);
+        setItems(combined);
+        if (combined.length > 0) setIsLoading(false);
+      }
+      else if (requestError && !firstError) {
+        firstError = requestError;
+      }
+      if (remaining === 0) {
+        setIsLoading(false);
+        if (!succeeded && firstError) {
+          setError(firstError);
+        }
+      }
+    });
+
+    return () => {
+      isCurrent = false;
     };
-    fetchItems();
-  }, []);
+  }, [providerKey]);
 
   const visibleItems = useMemo(() => {
     const query = musicFilter.toLowerCase();

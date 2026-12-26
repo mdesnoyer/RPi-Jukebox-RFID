@@ -21,19 +21,28 @@ const FolderListItem = ({
   isManagementSelecting,
   isSelecting,
   isSelected,
+  onPlayError,
   onToggleSelected,
   registerMusicToCard,
 }) => {
   const { t } = useTranslation();
   const { type, name, relpath } = folder;
 
-  const playItem = () => {
+  const playItem = async () => {
+    let response;
     switch(type) {
-      case 'directory': return request('play_folder', { folder: relpath, recursive: true });
-      case 'file': return request('play_single', { song_url: relpath });
+      case 'directory':
+        response = await request('play_folder', { folder: relpath, recursive: true });
+        break;
+      case 'file':
+        response = await request('play_single', { song_url: relpath });
+        break;
       // TODO: Add missing Podcast
       // TODO: Add missing Stream
       default: return;
+    }
+    if (response?.error && onPlayError) {
+      onPlayError(response.error);
     }
   }
 

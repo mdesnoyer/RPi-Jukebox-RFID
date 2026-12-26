@@ -3,6 +3,7 @@ import { useParams, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
 import {
+  Alert,
   CircularProgress,
   Grid,
   List,
@@ -30,47 +31,68 @@ const SongList = ({
   const contentUri = searchParams.get('content_uri') || undefined;
   const [songs, setSongs] = useState([]);
   const [error, setError] = useState(null);
+  const [playError, setPlayError] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    let isCurrent = true;
     const getSongList = async () => {
       setIsLoading(true);
-      const { result, error } = await request(
-        'songList',
-        {
-          album: decodeURIComponent(album),
-          albumartist: decodeURIComponent(artist),
-          content_uri: contentUri,
-          provider,
+      setError(null);
+      setPlayError(null);
+      try {
+        const { result, error } = await request(
+          'songList',
+          {
+            album,
+            albumartist: artist,
+            content_uri: contentUri,
+            provider,
+          }
+        );
+        if (!isCurrent) return;
+        if (result) {
+          setSongs(result);
         }
-      );
-      setIsLoading(false);
-
-      if(result) {
-        setSongs(result);
+        if (error) setError(error);
       }
-      if(error) setError(error);
+      catch (unexpectedError) {
+        if (isCurrent) setError(unexpectedError);
+      }
+      finally {
+        if (isCurrent) setIsLoading(false);
+      }
     }
 
     getSongList();
+    return () => {
+      isCurrent = false;
+    };
   }, [album, artist, contentUri, provider]);
 
   return (
     <Grid container id="song-list" size={12}>
       <SongListHeader provider={provider} view={view} />
       <SongListHeadline
-        album={decodeURIComponent(album)}
-        artist={decodeURIComponent(artist)}
+        album={album}
+        artist={artist}
       />
       <SongListControls
-        album={decodeURIComponent(album)}
-        albumartist={decodeURIComponent(artist)}
+        album={album}
+        albumartist={artist}
         contentUri={contentUri}
         disabled={songs.length === 0}
         isSelecting={isSelecting}
         provider={provider}
         registerMusicToCard={registerMusicToCard}
       />
+      {playError &&
+        <Grid size={12} sx={{ padding: '0 8px', marginTop: 1 }}>
+          <Alert onClose={() => setPlayError(null)} severity="error">
+            {playError}
+          </Alert>
+        </Grid>
+      }
       <Grid
         container
         size={12}
@@ -89,6 +111,11 @@ const SongList = ({
                   key={song.file || song.track}
                   song={song}
                   isSelecting={isSelecting}
+                  onPlayError={(err) => setPlayError(
+                    typeof err === 'string'
+                      ? err
+                      : (err?.message || t('library.playback-error', { defaultValue: 'Could not start playback.' })),
+                  )}
                   registerMusicToCard={registerMusicToCard}
                 />
               )}

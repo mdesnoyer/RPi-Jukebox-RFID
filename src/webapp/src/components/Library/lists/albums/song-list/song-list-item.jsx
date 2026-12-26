@@ -12,6 +12,7 @@ import request from '../../../../../utils/request'
 
 const SongListItem = ({
   isSelecting,
+  onPlayError,
   registerMusicToCard,
   song,
 }) => {
@@ -26,8 +27,11 @@ const SongListItem = ({
     title,
   } = song;
 
-  const playSingle = () => {
-    request(command, { song_url: file, provider })
+  const playSingle = async () => {
+    const { error } = await request(command, { song_url: file, provider });
+    if (error && onPlayError) {
+      onPlayError(error);
+    }
   }
 
   const registerSongToCard = () => (
