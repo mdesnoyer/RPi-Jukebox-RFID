@@ -74,3 +74,21 @@ def test_startup_discovers_bluetooth_cards(monkeypatch, driver, proplist):
         bluetooth_audio_buttons.activate_from_audio_monitor)
     activate.assert_called_once_with(
         proplist['device.description'], exact=False, open_initial_delay=0.1)
+
+
+def test_activate_skips_duplicate_live_listener(monkeypatch):
+    existing = MagicMock()
+    existing.is_alive.return_value = True
+    existing.device_name_request = 'Headset'
+    del existing.device_request
+    monkeypatch.setattr(bluetooth_audio_buttons, 'listener', [existing])
+    created = []
+    monkeypatch.setattr(
+        bluetooth_audio_buttons,
+        'EvDevKeyListener',
+        lambda **kwargs: created.append(kwargs),
+    )
+
+    bluetooth_audio_buttons.activate('Headset')
+
+    assert created == []
