@@ -329,6 +329,7 @@
       "disconnect": "Trennen",
       "refresh": "Spotify-Status aktualisieren",
       "popup-blocked": "Pop-ups müssen für die Spotify-Verbindung erlaubt sein.",
+      "receiver-expired": "Der Spotify-Soloist-Empfänger-Build ist abgelaufen (Exit-Status 10). Aktualisiere ihn mit: installation/components/install_soloist.sh && systemctl --user restart soloist",
       "paste": {
         "title": "Spotify-Verbindung abschließen",
         "intro": "Spotify wurde in einem neuen Fenster geöffnet. Führe dort diese Schritte aus:",
