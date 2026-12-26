@@ -34,10 +34,11 @@ MAX_REDIRECT_URL_LENGTH = 4096
 class SpotifyError(RuntimeError):
     """An expected Spotify configuration, authentication, or API failure."""
 
-    def __init__(self, message, *, status=None, code='spotify_error'):
+    def __init__(self, message, *, status=None, code='spotify_error', oauth_error=None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.oauth_error = oauth_error
 
 
 class SpotifyJsonStore:
@@ -47,17 +48,31 @@ class SpotifyJsonStore:
         self.path = Path(path).expanduser()
         self._lock = threading.RLock()
 
-    def load(self):
+    def load(self, *, raise_on_error=False, error_code='spotify_state_unreadable'):
         with self._lock:
             try:
                 with self.path.open(encoding='utf-8') as stream:
                     value = json.load(stream)
             except FileNotFoundError:
                 return None
-            except (OSError, json.JSONDecodeError) as error:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
                 logger.warning("Could not read Spotify state '%s': %s", self.path, error)
+                if raise_on_error:
+                    raise SpotifyError(
+                        f"Could not read Spotify state '{self.path}': {error}",
+                        status=500,
+                        code=error_code,
+                    ) from error
                 return None
-            return value if isinstance(value, dict) else None
+            if not isinstance(value, dict):
+                if raise_on_error:
+                    raise SpotifyError(
+                        f"Spotify state '{self.path}' must contain a JSON object.",
+                        status=500,
+                        code=error_code,
+                    )
+                return None
+            return value
 
     def save(self, tokens):
         with self._lock:
@@ -103,11 +118,26 @@ class SpotifyLibraryStore(SpotifyJsonStore):
     MODES = ('account', 'curated')
 
     def state(self):
-        value = self.load() or {}
-        mode = value.get('mode', 'account')
-        items = value.get('items', [])
+        value = self.load(
+            raise_on_error=True,
+            error_code='spotify_library_unreadable',
+        )
+        if value is None:
+            return {'mode': 'account', 'items': []}
+        raw_mode = value.get('mode', 'account')
+        # Fail closed to curated mode if an existing file has an unrecognized mode.
+        mode = raw_mode if raw_mode in self.MODES else 'curated'
+        items = value.get('items')
+        if items is None:
+            items = []
+        elif not isinstance(items, list):
+            raise SpotifyError(
+                f"Spotify state '{self.path}' contains an invalid items list.",
+                status=500,
+                code='spotify_library_unreadable',
+            )
         return {
-            'mode': mode if mode in self.MODES else 'account',
+            'mode': mode,
             'items': [
                 item for item in items
                 if isinstance(item, dict) and item.get('content_uri')
@@ -182,7 +212,9 @@ class SpotifyOAuth:
         self.clock = clock
         self._tokens = token_store.load()
         self._pending = {}
+        self._token_generation = 0
         self._lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
 
     @property
     def configured(self):
@@ -307,35 +339,75 @@ class SpotifyOAuth:
         with self._lock:
             self._tokens = None
             self._pending.clear()
+            self._token_generation += 1
             self.token_store.clear()
+
+    def _clear_if_generation(self, generation):
+        with self._lock:
+            if self._token_generation == generation:
+                self._tokens = None
+                self._token_generation += 1
+                self.token_store.clear()
+
+    def _current_token_locked(self, *, force_refresh, seen_token=None):
+        if not self._tokens:
+            raise SpotifyError(
+                'Connect a Spotify account before using this feature.',
+                status=401,
+                code='spotify_not_connected',
+            )
+        token = self._tokens.get('access_token')
+        expires_at = float(self._tokens.get('expires_at', 0))
+        fresh = token and expires_at > self.clock()
+        if fresh and (not force_refresh or (seen_token is not None and token != seen_token)):
+            return token
+        return None
 
     def access_token(self, *, force_refresh=False):
         with self._lock:
-            if not self._tokens:
-                raise SpotifyError(
-                    'Connect a Spotify account before using this feature.',
-                    status=401,
-                    code='spotify_not_connected',
-                )
-            expires_at = float(self._tokens.get('expires_at', 0))
-            if not force_refresh and self._tokens.get('access_token') and expires_at > self.clock():
-                return self._tokens['access_token']
+            token = self._current_token_locked(force_refresh=force_refresh)
+            if token:
+                return token
+            seen_token = self._tokens.get('access_token')
 
-            refresh_token = self._tokens.get('refresh_token')
-            if not refresh_token:
-                raise SpotifyError(
-                    'Spotify authorization has expired. Connect the account again.',
-                    status=401,
-                    code='spotify_not_connected',
+        # Serialize refresh calls without holding self._lock across HTTP so
+        # status(), authorization_url(), and disconnect() stay non-blocking.
+        with self._refresh_lock:
+            with self._lock:
+                token = self._current_token_locked(
+                    force_refresh=force_refresh,
+                    seen_token=seen_token,
                 )
-            tokens = self._token_request({
-                'client_id': self.client_id,
-                'grant_type': 'refresh_token',
-                'refresh_token': refresh_token,
-            })
+                if token:
+                    return token
+                refresh_token = self._tokens.get('refresh_token')
+                generation = self._token_generation
+                if not refresh_token:
+                    raise SpotifyError(
+                        'Spotify authorization has expired. Connect the account again.',
+                        status=401,
+                        code='spotify_not_connected',
+                    )
+            try:
+                tokens = self._token_request({
+                    'client_id': self.client_id,
+                    'grant_type': 'refresh_token',
+                    'refresh_token': refresh_token,
+                })
+            except SpotifyError as error:
+                if error.status in (400, 401) and error.oauth_error == 'invalid_grant':
+                    self._clear_if_generation(generation)
+                raise
             tokens.setdefault('refresh_token', refresh_token)
-            self._store_tokens(tokens)
-            return self._tokens['access_token']
+            with self._lock:
+                if self._token_generation != generation:
+                    raise SpotifyError(
+                        'Connect a Spotify account before using this feature.',
+                        status=401,
+                        code='spotify_not_connected',
+                    )
+                self._store_tokens(tokens)
+                return self._tokens['access_token']
 
     def _token_request(self, data):
         try:
@@ -348,10 +420,18 @@ class SpotifyOAuth:
             raise SpotifyError(f'Could not reach Spotify Accounts: {error}') from error
         if not response.ok:
             message = _spotify_error_message(response)
+            oauth_error = None
+            try:
+                payload = response.json()
+                if isinstance(payload, dict) and isinstance(payload.get('error'), str):
+                    oauth_error = payload['error']
+            except ValueError:
+                pass
             raise SpotifyError(
                 f'Spotify authorization failed: {message}',
                 status=response.status_code,
                 code='spotify_authorization_failed',
+                oauth_error=oauth_error,
             )
         try:
             return response.json()
@@ -364,6 +444,7 @@ class SpotifyOAuth:
         with self._lock:
             self.token_store.save(stored)
             self._tokens = stored
+            self._token_generation += 1
 
 
 class SpotifyWebApiClient:
