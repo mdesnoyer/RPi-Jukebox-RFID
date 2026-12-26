@@ -50,7 +50,7 @@ def activate(device_name: str, exact: bool = True, open_initial_delay: float = 0
     listener = list(filter(lambda x: x.is_alive(), listener))
     # Check that there is no running thread for this device already
     for thread in listener:
-        if thread.device_request == device_name and thread.is_alive():
+        if thread.device_name_request == device_name and thread.is_alive():
             logger.debug(f"Button listener thread already active for '{device_name}'")
             return
 

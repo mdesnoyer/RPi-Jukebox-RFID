@@ -45,8 +45,7 @@ def reader_install_dependencies(reader_path: str, dependency_install: str) -> No
             if dependency_install == 'auto' or pyil.input_yesno("Auto-configure system settings?", blank=True,
                                                                 prompt_color=Colors.lightgreen, prompt_hint=True):
                 print(f"{'=' * 80}")
-                subprocess.run('./setup.inc.sh', cwd=reader_path,
-                               shell=True, check=False)
+                subprocess.run(['bash', './setup.inc.sh'], cwd=reader_path, check=True)
                 print(f"\n{'=' * 80}\nExecuting shell support commands  ... done!\n")
 
 

@@ -145,7 +145,8 @@ class EvDevKeyListener(threading.Thread):
                                 try:
                                     func()
                                 except Exception as e:
-                                    logger.error(f'Error in callback {func.__name__} from button {ev.categorize(event)}\n'
+                                    callback_name = getattr(func, '__name__', repr(func))
+                                    logger.error(f'Error in callback {callback_name} from button {ev.categorize(event)}\n'
                                                  f'Reason: {e.__class__.__name__}: {e}')
                             else:
                                 logger.info(f'No callback registered for button {ev.categorize(event)}')

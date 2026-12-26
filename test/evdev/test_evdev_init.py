@@ -176,3 +176,48 @@ class TestParseDeviceConfig(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_evdev_listener_survives_failing_partial_callback():
+    import functools
+    from types import SimpleNamespace
+    import evdev
+    from components.controls.common.evdev_listener import EvDevKeyListener
+
+    listener = EvDevKeyListener('Keys', True, 'KeysThread')
+    calls = []
+
+    def boom(arg):
+        calls.append(('boom', arg))
+        raise RuntimeError('callback exploded')
+
+    def ok():
+        calls.append(('ok',))
+        listener.stop()
+
+    listener.button_callbacks = {
+        1: functools.partial(boom, 'x'),
+        2: ok,
+    }
+    events = [
+        SimpleNamespace(type=evdev.ecodes.EV_KEY, code=1, value=evdev.events.KeyEvent.key_down),
+        SimpleNamespace(type=evdev.ecodes.EV_KEY, code=2, value=evdev.events.KeyEvent.key_down),
+    ]
+    reads = {'count': 0}
+
+    def read_once():
+        reads['count'] += 1
+        if reads['count'] == 1:
+            return events
+        listener.stop()
+        return []
+
+    listener.device = SimpleNamespace(name='Keys', read=read_once)
+
+    with (
+        patch('components.controls.common.evdev_listener.select.select', return_value=([listener.device], [], [])),
+        patch('components.controls.common.evdev_listener.ev.categorize', return_value='KEY_1'),
+    ):
+        listener._listen()
+
+    assert calls == [('boom', 'x'), ('ok',)]
