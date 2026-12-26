@@ -87,7 +87,6 @@ import threading
 import logging
 import time
 import functools
-from pathlib import Path
 import components.player
 import jukebox.cfghandler
 import jukebox.utils as utils
@@ -96,6 +95,7 @@ import jukebox.multitimer as multitimer
 import jukebox.publishing as publishing
 import jukebox.playlistgenerator as playlistgenerator
 
+from jukebox.library import resolve_library_path
 from jukebox.NvManager import nv_manager
 from .coverart_cache_manager import CoverartCacheManager
 
@@ -282,13 +282,20 @@ class PlayerMPD:
         this method polls the status from mpd and stores the important inforamtion in the music_player_status,
         it will repeat itself in the intervall specified by self.mpd_status_poll_interval
         """
-        self.mpd_status.update(self.mpd_retry_with_mutex(self.mpd_client.status))
-        self.mpd_status.update(self.mpd_retry_with_mutex(self.mpd_client.currentsong))
+        status = self.mpd_retry_with_mutex(self.mpd_client.status)
+        current_song = self.mpd_retry_with_mutex(self.mpd_client.currentsong)
+        if not isinstance(status, dict):
+            return
+        self.mpd_status.update(status)
+        if isinstance(current_song, dict):
+            self.mpd_status.update(current_song)
 
         if self.mpd_status.get('elapsed') is not None:
             self.current_folder_status["ELAPSED"] = self.mpd_status['elapsed']
-            self.music_player_status['player_status']["CURRENTSONGPOS"] = self.mpd_status['song']
-            self.music_player_status['player_status']["CURRENTFILENAME"] = self.mpd_status['file']
+            if 'song' in self.mpd_status:
+                self.music_player_status['player_status']["CURRENTSONGPOS"] = self.mpd_status['song']
+            if 'file' in self.mpd_status:
+                self.music_player_status['player_status']["CURRENTFILENAME"] = self.mpd_status['file']
 
         if self.mpd_status.get('file') is not None:
             self.current_folder_status["CURRENTFILENAME"] = self.mpd_status['file']
@@ -573,7 +580,11 @@ class PlayerMPD:
 
     @plugs.tag
     def get_single_coverart(self, song_url):
-        mp3_file_path = Path(components.player.get_music_library_path(), song_url).expanduser()
+        mp3_file_path = resolve_library_path(
+            components.player.get_music_library_path(),
+            song_url,
+            allow_root=False,
+        )
         cache_filename = self.coverart_cache_manager.get_cache_filename(mp3_file_path)
 
         return cache_filename

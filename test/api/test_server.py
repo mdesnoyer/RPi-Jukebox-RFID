@@ -2126,3 +2126,77 @@ def test_apply_polled_playback_cannot_publish_play_after_reset_stop(monkeypatch)
     finally:
         release_refresh.set()
         player.exit()
+
+
+@pytest.mark.parametrize('stage', ['play', 'poll'])
+def test_coordinator_play_album_rolls_back_and_clears_last_played_on_disconnect(monkeypatch, stage):
+    monkeypatch.setattr(plugs, 'ALLOW_DIRECT_IMPORTS', True)
+    from types import SimpleNamespace
+    import jukebox.api.server as srv_mod
+    from components.player.backends.spotify import SpotifyPlayer
+    from components.player.coordinator import PlayerCoordinator
+    from components.player.spotify import SpotifyError
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_get(path, params=None):
+        if path == '/me/player/devices':
+            return {'devices': [{'id': 'dev_stale', 'name': 'Phoniebox', 'is_active': True}]}
+        if path == '/me/player':
+            if stage == 'poll':
+                entered.set()
+                release.wait(2.0)
+            return {
+                'is_playing': True,
+                'device': {'id': 'dev_stale', 'name': 'Phoniebox'},
+                'item': {'uri': 'spotify:track:1', 'name': 'Old', 'duration_ms': 1000, 'album': {}, 'artists': []},
+            }
+        return None
+
+    def fake_put(path, params=None, json_body=None):
+        if path == '/me/player/play' and stage == 'play':
+            entered.set()
+            release.wait(2.0)
+
+    oauth = SimpleNamespace(connected=True)
+    oauth.disconnect = lambda: setattr(oauth, 'connected', False)
+    service = SimpleNamespace(
+        api=SimpleNamespace(get=fake_get, put=fake_put),
+        catalog=SimpleNamespace(),
+        device_name='Phoniebox',
+        oauth=oauth,
+    )
+    player = SpotifyPlayer(service, poll_interval=3600.0)
+    service.player = player
+    mpd = SimpleNamespace(set_active=lambda a: None, stop=lambda: None, exit=lambda: None)
+    coord = PlayerCoordinator()
+    coord.register_backend('mpd', mpd, make_active=True)
+    coord.register_backend('spotify', player)
+    monkeypatch.setattr(srv_mod, '_get_player_controller', lambda: coord)
+    errors = []
+
+    def _run():
+        try:
+            coord.play_album('Artist', 'Album', 'spotify:album:old', 'spotify')
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        assert entered.wait(1.0)
+        handler = srv_mod.SpotifyStatusHandler.__new__(srv_mod.SpotifyStatusHandler)
+        handler.spotify_service = service
+        handler._disconnect()
+        assert oauth.connected is False
+        release.set()
+        t.join(2.0)
+        assert len(errors) == 1 and isinstance(errors[0], SpotifyError) and errors[0].code == 'spotify_state_reset'
+        assert coord._last_played_key is None
+        assert coord.get_active_backend() == 'mpd'
+        assert player._device_id is None
+        assert player.playerstatus()['state'] == 'stop'
+    finally:
+        release.set()
+        player.exit()

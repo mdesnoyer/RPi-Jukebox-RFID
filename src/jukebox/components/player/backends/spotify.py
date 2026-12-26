@@ -377,6 +377,18 @@ class SpotifyPlayer:
                 self._last_playback_body = body
         return reset_epoch
 
+    def prepare_playback(self):
+        """Verify connection and target device before stopping another backend."""
+        with self._lock:
+            if not self.service.oauth.connected:
+                raise SpotifyError(
+                    'Connect a Spotify account before using this feature.',
+                    status=401,
+                    code='spotify_not_connected',
+                )
+            reset_epoch = self._reset_epoch
+        self._ensure_device(transfer=False, reset_epoch=reset_epoch)
+
     def _ensure_device(self, *, transfer=True, reset_epoch=None):
         with self._lock:
             reset_epoch = self._resolve_reset_epoch_locked(reset_epoch)

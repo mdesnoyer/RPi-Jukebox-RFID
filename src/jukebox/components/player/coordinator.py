@@ -2,12 +2,15 @@ import logging
 import threading
 from typing import Any, Dict, Optional
 
+import jukebox.cfghandler
 import jukebox.plugs as plugs
+import jukebox.utils as utils
 
 from .playcontentcallback import PlayCardState, PlayContentCallbacks
 
 
 logger = logging.getLogger('jb.player')
+cfg = jukebox.cfghandler.get_handler('jukebox')
 
 
 class PlayerCoordinator:
@@ -24,6 +27,7 @@ class PlayerCoordinator:
         self._notified_active: Dict[str, bool] = {}
         self._reconciling_activation = False
         self._play_card_callbacks = play_card_callbacks
+        self._last_played_key = None
 
     def register_backend(self, name: str, backend: Any, make_active: bool = False) -> None:
         """Register a backend, selecting the first registered backend by default."""
@@ -63,11 +67,6 @@ class PlayerCoordinator:
         if self._default_backend_name is None:
             raise RuntimeError("No player backend is registered")
         return self._default_backend_name
-
-    def _begin_transition(self) -> int:
-        with self._lock:
-            self._transition_seq += 1
-            return self._transition_seq
 
     def _stop_backend_bounded(self, backend: Any) -> None:
         error = []
@@ -115,6 +114,7 @@ class PlayerCoordinator:
             if self._active_backend_name == name:
                 return backend
             self._active_backend_name = name
+            self._last_played_key = None
 
         self._sync_backend_activation()
         return backend
@@ -331,19 +331,152 @@ class PlayerCoordinator:
     def move(self):
         return self._call_active('move')
 
-    def _start_content(self, backend_name: str, action):
-        seq = self._begin_transition()
-        backend = self._select_backend(backend_name, expected_seq=seq)
-        if backend is None:
-            return None
-        return action(backend)
+    def _restore_backend(self, backend_name: str, previous_name: str, expected_seq: int) -> None:
+        with self._lock:
+            should_restore = (
+                self._transition_seq == expected_seq
+                and self._active_backend_name == backend_name
+                and previous_name in self._backends
+            )
+            if not should_restore:
+                return
+            self._active_backend_name = previous_name
+            self._last_played_key = None
+        self._sync_backend_activation()
+
+    def _play_on_backend(self, backend_name: str, action, *, expected_seq: int):
+        with self._lock:
+            backend = self._get_backend(backend_name)
+            previous_name = self._active_backend_name
+        switching = previous_name is not None and previous_name != backend_name
+        if switching:
+            prepare = getattr(backend, 'prepare_playback', None)
+            if callable(prepare):
+                prepare()
+        if switching or previous_name is None:
+            selected = self._select_backend(backend_name, expected_seq=expected_seq)
+            if selected is None:
+                return None, False
+        else:
+            with self._lock:
+                if self._transition_seq != expected_seq:
+                    return None, False
+            selected = backend
+        try:
+            return action(selected), True
+        except Exception:
+            if switching:
+                self._restore_backend(backend_name, previous_name, expected_seq)
+            raise
+
+    SECOND_SWIPE_METHODS = {
+        'toggle': 'toggle',
+        'play': 'play',
+        'skip': 'next',
+        'rewind': 'rewind',
+        'replay': 'replay',
+        'replay_if_stopped': 'replay_if_stopped',
+    }
+
+    @staticmethod
+    def _second_swipe_action_alias() -> str:
+        alias = cfg.getn('playermpd', 'second_swipe_action', 'alias', default='none')
+        return alias.lower() if isinstance(alias, str) and alias else 'none'
+
+    @classmethod
+    def _has_second_swipe_action(cls, alias: str) -> bool:
+        return alias in cls.SECOND_SWIPE_METHODS or alias == 'custom'
+
+    def _is_second_swipe(
+            self,
+            was_active: bool,
+            last_played_key,
+            backend: Any,
+            content_key,
+            callback_folder) -> bool:
+        if not was_active:
+            return False
+        backend_check = getattr(backend, 'is_second_swipe', None)
+        if callback_folder is not None and callable(backend_check):
+            if last_played_key is not None and last_played_key != content_key:
+                return False
+            return bool(backend_check(callback_folder))
+        if last_played_key != content_key:
+            return False
+        has_last = getattr(backend, 'has_last_playback', None)
+        if callable(has_last) and not has_last():
+            return False
+        return self._has_second_swipe_action(self._second_swipe_action_alias())
+
+    def clear_last_played(self, backend_name: Optional[str] = None) -> None:
+        """Forget the tracked last-played item, optionally scoped to one backend."""
+        with self._lock:
+            if self._last_played_key is None:
+                return
+            if backend_name is None or self._last_played_key[1] == backend_name:
+                self._last_played_key = None
+
+    def _run_second_swipe(self, backend: Any, start_action, *, is_folder: bool):
+        if (is_folder
+                and callable(getattr(backend, 'play_second_swipe', None))
+                and getattr(backend, 'second_swipe_action', True) is not None):
+            return self._call_backend(backend, 'play_second_swipe')
+        alias = self._second_swipe_action_alias()
+        method = self.SECOND_SWIPE_METHODS.get(alias)
+        if method is not None:
+            return self._call_backend(backend, method)
+        if alias == 'custom':
+            custom_action = utils.decode_rpc_call(
+                cfg.getn('playermpd', 'second_swipe_action', default=None)
+            )
+            if custom_action is not None:
+                return plugs.call_ignore_errors(
+                    custom_action['package'],
+                    custom_action['plugin'],
+                    custom_action['method'],
+                    args=custom_action['args'] or (),
+                    kwargs=custom_action['kwargs'] or {},
+                )
+        return start_action(backend)
+
+    def _play_content(self, backend_name: str, content_key, start_action, *, callback_folder=None):
+        with self._lock:
+            backend = self._get_backend(backend_name)
+            was_active = self._active_backend_name == backend_name
+            last_played_key = self._last_played_key
+            self._transition_seq += 1
+            seq = self._transition_seq
+        is_second = self._is_second_swipe(
+            was_active,
+            last_played_key,
+            backend,
+            content_key,
+            callback_folder,
+        )
+        if callback_folder is not None and self._play_card_callbacks is not None:
+            state = PlayCardState.secondSwipe if is_second else PlayCardState.firstSwipe
+            self._play_card_callbacks.run_callbacks(callback_folder, state)
+        if is_second:
+            return self._run_second_swipe(backend, start_action, is_folder=callback_folder is not None)
+        result, committed = self._play_on_backend(backend_name, start_action, expected_seq=seq)
+        if committed:
+            with self._lock:
+                if self._transition_seq == seq:
+                    self._last_played_key = content_key
+        return result
 
     @plugs.tag
     @plugs.concurrent
     def play_single(self, song_url, provider=None):
         backend_name = self._resolve_content_backend_name(provider, song_url)
-        return self._start_content(
+        content_key = (
+            ('uri', backend_name, song_url)
+            if isinstance(song_url, str) and song_url.startswith('spotify:')
+            else ('single', backend_name, song_url)
+        )
+        return self._play_content(
             backend_name,
+            content_key,
             lambda backend: self._call_backend(backend, 'play_single', song_url),
         )
 
@@ -354,21 +487,33 @@ class PlayerCoordinator:
 
     @plugs.tag
     @plugs.concurrent
-    def play_card(self, folder: str, recursive: bool = False):
-        backend_name = self._resolve_content_backend_name()
+    def play_card(self, folder: str, recursive: bool = False, provider=None, content_uri=None):
+        target_uri = content_uri or folder
+        backend_name = self._resolve_content_backend_name(provider, target_uri)
+        is_spotify = (
+            backend_name == 'spotify'
+            or (isinstance(target_uri, str) and target_uri.startswith('spotify:'))
+        )
+        if is_spotify:
+            content_key = ('uri', backend_name, target_uri)
+            callback_folder = None
 
-        def _run(backend):
-            is_second_swipe = self._call_backend(backend, 'is_second_swipe', folder)
-            if is_second_swipe:
-                if self._play_card_callbacks is not None:
-                    self._play_card_callbacks.run_callbacks(folder, PlayCardState.secondSwipe)
-                return self._call_backend(backend, 'play_second_swipe')
-
-            if self._play_card_callbacks is not None:
-                self._play_card_callbacks.run_callbacks(folder, PlayCardState.firstSwipe)
-            return self._call_backend(backend, 'play_folder', folder, recursive)
-
-        return self._start_content(backend_name, _run)
+            def start_action(backend):
+                if callable(getattr(backend, 'play_folder', None)):
+                    return self._call_backend(backend, 'play_folder', folder, recursive)
+                return self._call_backend(backend, 'play_album', '', '', target_uri)
+        else:
+            content_key = ('folder', backend_name, folder)
+            callback_folder = folder
+            start_action = lambda backend: self._call_backend(  # noqa: E731
+                backend, 'play_folder', folder, recursive
+            )
+        return self._play_content(
+            backend_name,
+            content_key,
+            start_action,
+            callback_folder=callback_folder,
+        )
 
     @plugs.tag
     @plugs.concurrent
@@ -404,11 +549,7 @@ class PlayerCoordinator:
     @plugs.tag
     @plugs.concurrent
     def play_folder(self, folder: str, recursive: bool = False) -> None:
-        backend_name = self._resolve_content_backend_name()
-        return self._start_content(
-            backend_name,
-            lambda backend: self._call_backend(backend, 'play_folder', folder, recursive),
-        )
+        return self.play_card(folder, recursive)
 
     @plugs.tag
     @plugs.concurrent
@@ -420,8 +561,14 @@ class PlayerCoordinator:
             provider=None):
         backend_name = self._resolve_content_backend_name(provider, content_uri)
         args = (albumartist, album, content_uri) if content_uri else (albumartist, album)
-        return self._start_content(
+        content_key = (
+            ('uri', backend_name, content_uri)
+            if isinstance(content_uri, str) and content_uri.startswith('spotify:')
+            else ('album', backend_name, content_uri or (albumartist, album))
+        )
+        return self._play_content(
             backend_name,
+            content_key,
             lambda backend: self._call_backend(backend, 'play_album', *args),
         )
 
