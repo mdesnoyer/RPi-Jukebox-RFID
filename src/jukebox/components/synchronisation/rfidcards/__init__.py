@@ -27,8 +27,11 @@ import socket
 import os
 import shutil
 
+from pathlib import Path, PurePosixPath
+
 from components.rfid.reader import RfidCardDetectState
 from components.player.playcontentcallback import PlayCardState
+from jukebox.library import LibraryError, resolve_library_path
 
 
 logger = logging.getLogger('jb.sync_rfidcards')
@@ -84,6 +87,8 @@ class SyncRfidcards:
             self.sync_card_database(card_id)
 
     def _play_card_callback(self, folder: str, state: PlayCardState):
+        if isinstance(folder, str) and folder.startswith('spotify:'):
+            return
         if state == PlayCardState.firstSwipe:
             self.sync_folder(folder)
 
@@ -220,18 +225,39 @@ class SyncRfidcards:
 
         return _files_synced
 
+    def _resolve_sync_folder(self, folder: str):
+        if not isinstance(folder, str):
+            raise LibraryError(400, 'invalid_path', 'The library path must be a string.')
+        if (
+            '\x00' in folder
+            or '\\' in folder
+            or folder.startswith(('~', '//'))
+            or '..' in PurePosixPath(folder).parts
+        ):
+            raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.')
+
+        music_library_path = components.player.get_music_library_path()
+        if not music_library_path:
+            raise LibraryError(503, 'library_unavailable', 'The MPD music-library path is unavailable.')
+        music_root = Path(music_library_path).expanduser().resolve(strict=True)
+        resolved_dst = resolve_library_path(music_root, folder or '.', allow_root=True)
+        rel_folder = resolved_dst.relative_to(music_root).as_posix()
+        return '' if rel_folder == '.' else rel_folder, resolved_dst
+
     def _sync_folder(self, folder: str) -> bool:
         logger.info(f"Syncing Folder '{folder}'")
+        rel_folder, resolved_dst = self._resolve_sync_folder(folder)
 
         if not self._is_server_reachable():
             return False
 
         _sync_remote_path_audio = os.path.join(self._sync_remote_path, "audiofolders")
-        _music_library_path = components.player.get_music_library_path()
-        _cleaned_foldername = syncutils.clean_foldername(_music_library_path, folder)
-        _src_path = syncutils.ensure_trailing_slash(os.path.join(_sync_remote_path_audio, _cleaned_foldername))
-        # TODO fix general absolut/relativ folder path handling
-        _dst_path = syncutils.ensure_trailing_slash(os.path.join(_music_library_path, folder))
+        if not self._sync_is_mode_ssh and os.path.isdir(_sync_remote_path_audio):
+            resolve_library_path(_sync_remote_path_audio, rel_folder or '.', allow_root=True)
+        _src_path = syncutils.ensure_trailing_slash(
+            os.path.join(_sync_remote_path_audio, rel_folder) if rel_folder else _sync_remote_path_audio
+        )
+        _dst_path = syncutils.ensure_trailing_slash(str(resolved_dst))
 
         _files_synced = False
         if self._is_dir_remote(_src_path):
