@@ -119,8 +119,22 @@ def get_app_settings():
     }
 
 
+ALLOWED_APP_SETTINGS = {'show_covers': bool}
+
+
 @plugin.register
-def set_app_settings(settings={}):
+def set_app_settings(settings=None):
     """Set configuration settings for the web app."""
+    if settings is None:
+        settings = {}
+    if not isinstance(settings, dict):
+        raise ValueError("Settings must be a dict.")
     for key, value in settings.items():
-        cfg.setn('webapp', key, value=value)
+        if key not in ALLOWED_APP_SETTINGS:
+            raise ValueError(f"Setting '{key}' is not allowed.")
+        expected_type = ALLOWED_APP_SETTINGS[key]
+        if type(value) is not expected_type:
+            raise ValueError(f"Setting '{key}' must be of type {expected_type.__name__}.")
+    with cfg:
+        for key, value in settings.items():
+            cfg.setn('webapp', key, value=value)
