@@ -143,8 +143,8 @@ def check_card_database():
             # TODO: Further checks for illegal entries?
 
 
-@plugs.register
-def load_card_database(filename):
+def load_card_database():
+    filename = cfg_main.getn('rfid', 'card_database')
     try:
         cfg_cards.load(filename)
     except FileNotFoundError:
@@ -156,18 +156,14 @@ def load_card_database(filename):
     publishing.get_publisher().send(f'{plugs.loaded_as(__name__)}.database.has_changed', time.ctime())
 
 
-@plugs.register
-def save_card_database(filename=None, *, only_if_changed=True):
-    """Store the current card database. If filename is None, it is saved back to the file it was loaded from"""
-    if filename is None:
-        cfg_cards.save(only_if_changed=only_if_changed)
-    else:
-        jukebox.cfghandler.write_yaml(cfg_cards, filename, only_if_changed=only_if_changed)
+def save_card_database(*, only_if_changed=True):
+    """Store the current card database back to the file it was loaded from"""
+    cfg_cards.save(only_if_changed=only_if_changed)
 
 
 @plugs.finalize
 def finalize():
-    load_card_database(cfg_main.getn('rfid', 'card_database'))
+    load_card_database()
 
 
 @plugs.atexit
