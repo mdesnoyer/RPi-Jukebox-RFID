@@ -87,7 +87,6 @@ import threading
 import logging
 import time
 import functools
-from pathlib import Path
 import components.player
 import jukebox.cfghandler
 import jukebox.utils as utils
@@ -96,6 +95,7 @@ import jukebox.multitimer as multitimer
 import jukebox.publishing as publishing
 import jukebox.playlistgenerator as playlistgenerator
 
+from jukebox.library import resolve_library_path
 from jukebox.NvManager import nv_manager
 from .coverart_cache_manager import CoverartCacheManager
 
@@ -573,7 +573,12 @@ class PlayerMPD:
 
     @plugs.tag
     def get_single_coverart(self, song_url):
-        mp3_file_path = Path(components.player.get_music_library_path(), song_url).expanduser()
+        mp3_file_path = resolve_library_path(
+            components.player.get_music_library_path(),
+            song_url,
+            allow_root=False,
+            require_exists=True,
+        )
         cache_filename = self.coverart_cache_manager.get_cache_filename(mp3_file_path)
 
         return cache_filename
