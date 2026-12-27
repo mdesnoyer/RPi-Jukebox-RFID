@@ -97,6 +97,8 @@ import jukebox.publishing as publishing
 import jukebox.playlistgenerator as playlistgenerator
 
 from jukebox.NvManager import nv_manager
+from jukebox.library import LibraryError, resolve_library_path
+from jukebox.urlvalidation import validate_public_http_url
 from .coverart_cache_manager import CoverartCacheManager
 
 logger = logging.getLogger('jb.PlayerMPD')
@@ -438,7 +440,8 @@ class PlayerMPD:
         Will reset settings to folder config"""
         logger.debug("Replay")
         with self.mpd_lock:
-            self.play_folder(self.music_player_status['player_status']['last_played_folder'])
+            folder = self.music_player_status['player_status']['last_played_folder']
+        self.play_folder(folder)
 
     @plugs.tag
     def toggle(self):
@@ -455,8 +458,10 @@ class PlayerMPD:
         > To me this seems much like the behaviour of play,
         > but we keep it as it is specifically implemented in box 2.X"""
         with self.mpd_lock:
-            if self.mpd_status['state'] == 'stop':
-                self.play_folder(self.music_player_status['player_status']['last_played_folder'])
+            if self.mpd_status['state'] != 'stop':
+                return
+            folder = self.music_player_status['player_status']['last_played_folder']
+        self.play_folder(folder)
 
     # Shuffle
     def _shuffle(self, random):
@@ -542,11 +547,62 @@ class PlayerMPD:
         # MPDClient.swapid(song1, song2)
         raise NotImplementedError
 
+    @staticmethod
+    def _resolve_music_root() -> Path:
+        music_library_path = components.player.get_music_library_path()
+        if not music_library_path:
+            raise LibraryError(503, 'library_unavailable', 'The MPD music-library path is unavailable.')
+        return Path(music_library_path).expanduser().resolve(strict=True)
+
+    @staticmethod
+    def _resolve_local_path(
+        music_root: Path,
+        value: str,
+        *,
+        allow_root: bool = False,
+        require_exists: bool = True,
+    ) -> Path:
+        if not isinstance(value, str):
+            raise LibraryError(400, 'invalid_path', 'The library path must be a string.')
+        if '\x00' in value or '\\' in value or value.startswith('~'):
+            raise LibraryError(400, 'invalid_path', 'The library path contains invalid characters.')
+        resolved = resolve_library_path(music_root, value, allow_root=allow_root, require_exists=False)
+        if require_exists:
+            resolved = resolve_library_path(music_root, value, allow_root=allow_root, require_exists=True)
+        return resolved
+
+    @classmethod
+    def _filter_playlist_uris(cls, uris, music_root: Path):
+        valid_uris = []
+        host_cache = {}
+        for uri in uris:
+            if not isinstance(uri, str):
+                logger.error(f"Skipping invalid playlist URI: {uri!r}")
+                continue
+            try:
+                if '://' in uri:
+                    valid_uris.append(validate_public_http_url(uri, host_cache))
+                else:
+                    cls._resolve_local_path(music_root, uri, allow_root=False, require_exists=True)
+                    valid_uris.append(uri)
+            except (ValueError, LibraryError, OSError) as e:
+                logger.error(f"{e.__class__.__qualname__}: {e} at uri {uri}")
+        return valid_uris
+
     @plugs.tag
     def play_single(self, song_url):
+        if not isinstance(song_url, str) or not song_url:
+            raise ValueError('song_url must be a non-empty string.')
+        if '://' in song_url:
+            target = validate_public_http_url(song_url)
+        else:
+            music_root = self._resolve_music_root()
+            resolved = self._resolve_local_path(music_root, song_url, allow_root=False, require_exists=True)
+            target = resolved.relative_to(music_root).as_posix()
+
         with self.mpd_lock:
             self.mpd_client.clear()
-            self.mpd_client.addid(song_url)
+            self.mpd_client.addid(target)
             self.mpd_client.play()
 
     @plugs.tag
@@ -617,15 +673,20 @@ class PlayerMPD:
         :param recursive: Add folder recursively
         """
         # TODO: This changes the current state -> Need to save last state
-        with self.mpd_lock:
-            logger.info(f"Play folder: '{folder}'")
-            self.mpd_client.clear()
+        logger.info(f"Play folder: '{folder}'")
+        music_root = self._resolve_music_root()
+        self._resolve_local_path(music_root, folder, allow_root=True, require_exists=False)
+        plc = playlistgenerator.PlaylistCollector(str(music_root))
+        plc.parse(folder, recursive)
+        valid_uris = self._filter_playlist_uris(plc, music_root)
+        if not valid_uris:
+            return
 
-            plc = playlistgenerator.PlaylistCollector(components.player.get_music_library_path())
-            plc.parse(folder, recursive)
+        with self.mpd_lock:
+            self.mpd_client.clear()
             uri = '--unset--'
             try:
-                for uri in plc:
+                for uri in valid_uris:
                     self.mpd_client.addid(uri)
             except mpd.base.CommandError as e:
                 logger.error(f"{e.__class__.__qualname__}: {e} at uri {uri}")
