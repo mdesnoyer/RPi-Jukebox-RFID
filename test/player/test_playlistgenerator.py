@@ -40,10 +40,17 @@ def test_decode_podcast_core_defaults_to_utf8_when_encoding_is_none(monkeypatch)
     import jukebox.playlistgenerator as pg
 
     feed = b'<rss><channel><item><enclosure url="https://example.com/ep1.mp3"/></item></channel></rss>'
+    monkeypatch.setattr(pg, 'validate_public_http_url', lambda url, host_cache=None: url)
     monkeypatch.setattr(
         pg.requests,
         'get',
-        lambda url: SimpleNamespace(status_code=200, encoding=None, content=feed),
+        lambda url, **kwargs: SimpleNamespace(
+            status_code=200,
+            encoding=None,
+            headers={},
+            content=feed,
+            iter_content=lambda chunk_size=65536: [feed],
+        ),
     )
     playlist = []
     pg.decode_podcast_core('https://example.com/feed.xml', playlist)
