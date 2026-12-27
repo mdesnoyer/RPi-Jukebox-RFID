@@ -41,13 +41,43 @@ _install_autohotspot_dhcpcd() {
 
 
     # configure hostapd conf
-    config_file_backup "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
+    local hostapd_conf
+    if ! hostapd_conf=$(
+        WIFI_INTERFACE="${WIFI_INTERFACE}" \
+        AUTOHOTSPOT_SSID="${AUTOHOTSPOT_SSID}" \
+        AUTOHOTSPOT_PASSWORD="${AUTOHOTSPOT_PASSWORD}" \
+        AUTOHOTSPOT_COUNTRYCODE="${AUTOHOTSPOT_COUNTRYCODE}" \
+        python3 - "${AUTOHOTSPOT_DHCPCD_RESOURCES_PATH}/hostapd.conf" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
 
-    sudo cp "${AUTOHOTSPOT_DHCPCD_RESOURCES_PATH}"/hostapd.conf "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
-    sudo sed -i "s|%%WIFI_INTERFACE%%|${WIFI_INTERFACE}|g" "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
-    sudo sed -i "s|%%AUTOHOTSPOT_SSID%%|${AUTOHOTSPOT_SSID}|g" "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
-    sudo sed -i "s|%%AUTOHOTSPOT_PASSWORD%%|${AUTOHOTSPOT_PASSWORD}|g" "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
-    sudo sed -i "s|%%AUTOHOTSPOT_COUNTRYCODE%%|${AUTOHOTSPOT_COUNTRYCODE}|g" "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
+keys = (
+    b'WIFI_INTERFACE',
+    b'AUTOHOTSPOT_SSID',
+    b'AUTOHOTSPOT_PASSWORD',
+    b'AUTOHOTSPOT_COUNTRYCODE',
+)
+values = {key: os.environb.get(key, b'') for key in keys}
+for key, value in values.items():
+    if any(byte < 32 or byte == 127 for byte in value):
+        print(f'ERROR: {key.decode()} contains invalid control characters', file=sys.stderr)
+        sys.exit(1)
+
+template = Path(sys.argv[1]).read_bytes()
+pattern = b'%%(' + b'|'.join(values) + b')%%'
+rendered = re.sub(pattern, lambda match: values[match.group(1)], template)
+sys.stdout.buffer.write(rendered + b'.')
+PY
+    ); then
+        exit_on_error "ERROR: failed to render ${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
+    fi
+
+    config_file_backup "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
+    if ! printf '%s' "${hostapd_conf%.}" | sudo tee "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}" >/dev/null; then
+        exit_on_error "ERROR: failed to write ${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
+    fi
 
 
     # configure hostapd daemon
@@ -147,8 +177,12 @@ _autohotspot_check_dhcpcd() {
 
     verify_files_exists "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
     verify_file_contains_string "interface=${WIFI_INTERFACE}" "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
-    verify_file_contains_string "ssid=${AUTOHOTSPOT_SSID}" "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
-    verify_file_contains_string "wpa_passphrase=${AUTOHOTSPOT_PASSWORD}" "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
+    if ! printf '%s\n' "ssid=${AUTOHOTSPOT_SSID}" | sudo grep -Fxqf - "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"; then
+        exit_on_error "ERROR: expected ssid not found in '${AUTOHOTSPOT_HOSTAPD_CONF_FILE}'"
+    fi
+    if ! printf '%s\n' "wpa_passphrase=${AUTOHOTSPOT_PASSWORD}" | sudo grep -Fxqf - "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"; then
+        exit_on_error "ERROR: expected wpa_passphrase not found in '${AUTOHOTSPOT_HOSTAPD_CONF_FILE}'"
+    fi
     verify_file_contains_string "country_code=${AUTOHOTSPOT_COUNTRYCODE}" "${AUTOHOTSPOT_HOSTAPD_CONF_FILE}"
 
     verify_files_exists "${AUTOHOTSPOT_HOSTAPD_DAEMON_CONF_FILE}"
