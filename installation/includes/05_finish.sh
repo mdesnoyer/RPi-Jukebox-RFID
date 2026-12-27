@@ -23,6 +23,13 @@ Don't forget to upload files.
 "
   fi
 
+  # Console only, the generated password stays out of the installation log
+  if [[ -n "${GENERATED_SMB_PASSWORD:-}" ]]; then
+    print_c "To access the Samba share 'phoniebox', sign in as '${CURRENT_USER}'
+with the password: ${GENERATED_SMB_PASSWORD}
+"
+  fi
+
   if [[ -n "${ANSWER_FILE}" ]]; then
     print_lc "Reboot to start the Phoniebox: sudo reboot"
     log "DONE: finish"
