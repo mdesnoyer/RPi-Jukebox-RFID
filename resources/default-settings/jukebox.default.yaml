@@ -107,6 +107,9 @@ api:
   # HTTP RPC (/api/v1/rpc) and WebSocket events (/api/v1/events) for the Web App and other clients
   bind_address: 127.0.0.1
   port: 5556
+  # Additional hostnames accepted in the HTTP Host header besides localhost, literal IPs, and the local hostname.
+  # Also add custom hostnames (or a renamed host) to server_name in /etc/nginx/sites-available/default and reload nginx.
+  allowed_hosts: []
 rfid:
   reader_config: ../../shared/settings/rfid.yaml
   card_database: ../../shared/settings/cards.yaml
