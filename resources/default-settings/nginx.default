@@ -27,6 +27,12 @@ server {
 		try_files $uri $uri/ =404;
 	}
 
+	location ^~ /cover-cache/ {
+		add_header X-Content-Type-Options "nosniff" always;
+		add_header Content-Security-Policy "default-src 'none'; img-src 'self'; style-src 'none'; script-src 'none'" always;
+		try_files $uri =404;
+	}
+
 	location = /api/v1/library/files {
 		client_max_body_size 1g;
 		client_body_timeout 1h;

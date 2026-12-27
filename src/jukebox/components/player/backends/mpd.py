@@ -584,6 +584,7 @@ class PlayerMPD:
             components.player.get_music_library_path(),
             song_url,
             allow_root=False,
+            require_exists=True,
         )
         cache_filename = self.coverart_cache_manager.get_cache_filename(mp3_file_path)
 

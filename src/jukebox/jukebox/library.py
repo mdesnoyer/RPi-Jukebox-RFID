@@ -70,15 +70,31 @@ def _parse_relative_path(value, *, allow_root):
 
 def resolve_library_path(root, value, *, allow_root=True, require_exists=False):
     """Resolve a relative or internal absolute path without escaping ``root``."""
-    root = Path(root).expanduser().resolve(strict=True)
-    candidate = Path(value).expanduser()
-    if not candidate.is_absolute():
-        parts = _parse_relative_path(str(value), allow_root=allow_root)
+    raw_root = Path(os.path.abspath(os.path.expanduser(os.fspath(root))))
+    root = raw_root.resolve(strict=True)
+    if not isinstance(value, str) or '\x00' in value or '\\' in value or value.startswith('~'):
+        raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.')
+
+    candidate = Path(value)
+    if candidate.is_absolute():
+        norm = Path(os.path.normpath(value))
+        if not (_contains_path(root, norm) or _contains_path(raw_root, norm)):
+            raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.')
+    else:
+        parts = _parse_relative_path(value, allow_root=allow_root)
         candidate = root.joinpath(*parts)
 
-    resolved = candidate.resolve(strict=require_exists)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError) as error:
+        raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.') from error
     if not _contains_path(root, resolved) or (not allow_root and resolved == root):
         raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.')
+
+    if require_exists:
+        resolved = candidate.resolve(strict=True)
+        if not _contains_path(root, resolved) or (not allow_root and resolved == root):
+            raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.')
     return resolved
 
 
