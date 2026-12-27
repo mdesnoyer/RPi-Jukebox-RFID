@@ -1,4 +1,5 @@
 import os
+import stat
 
 import pytest
 
@@ -167,10 +168,164 @@ def test_update_returns_mpd_job_identifier(music_library):
     assert updates == ['update']
 
 
-def test_uploaded_file_mode_is_shared_writable(music_library):
+def test_uploaded_file_mode_is_group_writable(music_library):
     library, root, _ = music_library
     upload = library.start_upload('.', 'track.wav')
     upload.write(b'audio')
     upload.finish()
 
-    assert os.stat(root / 'track.wav').st_mode & 0o777 == 0o666
+    assert stat.S_IMODE(os.stat(root / 'track.wav').st_mode) == 0o660
+
+
+def test_create_folder_sets_group_writable_mode(music_library):
+    library, root, _ = music_library
+
+    path = library.create_folder('.', 'Album')
+
+    assert stat.S_IMODE(os.stat(root / path).st_mode) == 0o2770
+
+
+def test_upload_and_create_folder_reject_symlinked_parents(music_library, tmp_path):
+    library, root, _ = music_library
+    real_dir = root / 'real'
+    real_dir.mkdir()
+    (root / 'internal_link').symlink_to(real_dir, target_is_directory=True)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (root / 'external_link').symlink_to(outside, target_is_directory=True)
+
+    for folder in ('internal_link', 'external_link'):
+        with pytest.raises(LibraryError) as upload_error:
+            library.start_upload(folder, 'track.mp3')
+        assert upload_error.value.status == 400
+        assert upload_error.value.code == 'invalid_path'
+
+        with pytest.raises(LibraryError) as folder_error:
+            library.create_folder(folder, 'Child')
+        assert folder_error.value.status == 400
+        assert folder_error.value.code == 'invalid_path'
+
+    assert not (real_dir / 'track.mp3').exists()
+    assert not (real_dir / 'Child').exists()
+    assert not (outside / 'track.mp3').exists()
+    assert not (outside / 'Child').exists()
+
+    (root / 'regular.mp3').write_bytes(b'audio')
+    with pytest.raises(LibraryError) as not_dir_error:
+        library.start_upload('regular.mp3', 'track.mp3')
+    assert not_dir_error.value.status == 400
+    assert not_dir_error.value.code == 'not_a_folder'
+
+
+def test_delete_entries_does_not_follow_nested_symlink_outside(music_library, tmp_path):
+    library, root, _ = music_library
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    outside_file = outside / 'keep.txt'
+    outside_file.write_bytes(b'keep')
+
+    album = root / 'Album'
+    album.mkdir()
+    (album / 'track.mp3').write_bytes(b'audio')
+    (album / 'escape_dir').symlink_to(outside, target_is_directory=True)
+    (album / 'escape_file.mp3').symlink_to(outside_file)
+
+    assert library.delete_entries(['Album']) == ['Album']
+    assert not album.exists()
+    assert outside_file.read_bytes() == b'keep'
+
+
+def test_delete_entries_rejects_missing_parent_or_entry(music_library):
+    library, root, _ = music_library
+    keep = root / 'keep.mp3'
+    keep.write_bytes(b'audio')
+
+    for missing in ('missing.mp3', 'missing-dir/track.mp3'):
+        with pytest.raises(LibraryError) as error:
+            library.delete_entries(['keep.mp3', missing])
+        assert error.value.status == 404
+        assert error.value.code == 'entry_not_found'
+        assert keep.exists()
+
+
+def test_delete_entries_rejects_symlinked_parent_and_keeps_internal_target(music_library):
+    library, root, _ = music_library
+    real_dir = root / 'real'
+    real_dir.mkdir()
+    target = real_dir / 'track.mp3'
+    target.write_bytes(b'audio')
+    (root / 'alias').symlink_to(real_dir, target_is_directory=True)
+    (root / 'file_link.mp3').symlink_to(target)
+
+    with pytest.raises(LibraryError) as error:
+        library.delete_entries(['alias/track.mp3'])
+    assert error.value.status == 400
+    assert error.value.code == 'invalid_path'
+    assert target.exists()
+
+    assert library.delete_entries(['file_link.mp3']) == ['file_link.mp3']
+    assert not (root / 'file_link.mp3').is_symlink()
+    assert target.exists()
+
+
+def test_upload_stays_anchored_to_original_parent_dir_if_swapped(music_library, tmp_path):
+    library, root, _ = music_library
+    album = root / 'Album'
+    album.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    moved = root / 'Album.moved'
+
+    upload = library.start_upload('Album', 'song.mp3')
+    upload.write(b'audio data')
+    album.rename(moved)
+    album.symlink_to(outside, target_is_directory=True)
+
+    upload.finish()
+
+    assert (moved / 'song.mp3').read_bytes() == b'audio data'
+    assert not (outside / 'song.mp3').exists()
+
+
+def test_library_operations_do_not_leak_file_descriptors(music_library):
+    library, root, _ = music_library
+    before = len(os.listdir('/proc/self/fd'))
+
+    library.create_folder('.', 'Batch')
+    for idx in range(5):
+        upload = library.start_upload('Batch', f'track-{idx}.mp3')
+        upload.write(b'x')
+        upload.finish()
+    cancelled = library.start_upload('Batch', 'cancel.mp3')
+    cancelled.write(b'y')
+    cancelled.abort()
+    library.delete_entries(['Batch', 'Batch/track-0.mp3', 'Batch/track-1.mp3'])
+
+    assert not (root / 'Batch').exists()
+    assert len(os.listdir('/proc/self/fd')) == before
+
+
+def test_delete_entries_keeps_open_fds_bounded_across_many_dirs(music_library, monkeypatch):
+    library, root, _ = music_library
+    paths = []
+    for idx in range(40):
+        sub = root / f'dir-{idx:02d}'
+        sub.mkdir()
+        (sub / 'track.mp3').write_bytes(b'x')
+        paths.append(f'dir-{idx:02d}/track.mp3')
+
+    baseline = len(os.listdir('/proc/self/fd'))
+    peak_extra = 0
+    real_lstat = os.lstat
+
+    def _tracking_lstat(*args, **kwargs):
+        nonlocal peak_extra
+        peak_extra = max(peak_extra, len(os.listdir('/proc/self/fd')) - baseline)
+        return real_lstat(*args, **kwargs)
+
+    monkeypatch.setattr(os, 'lstat', _tracking_lstat)
+    deleted = library.delete_entries(paths)
+
+    assert len(deleted) == 40
+    assert peak_extra <= 5
+    assert len(os.listdir('/proc/self/fd')) == baseline

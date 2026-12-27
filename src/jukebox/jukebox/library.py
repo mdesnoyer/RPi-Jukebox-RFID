@@ -3,13 +3,15 @@
 
 import errno
 import os
-import shutil
-import tempfile
+import secrets
+import stat
 from pathlib import Path, PurePosixPath
 
 
 MAX_UPLOAD_SIZE = 1024 * 1024 * 1024
 MAX_DELETE_ENTRIES = 1000
+FILE_MODE = 0o660
+DIR_MODE = 0o2770
 
 AUDIO_EXTENSIONS = frozenset({
     '.aac',
@@ -129,16 +131,216 @@ def _operation_error(error, action):
     return LibraryError(500, 'storage_error', f'Could not {action}: {error.strerror or error}.')
 
 
+def _close_quietly(fd):
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _open_dir_nofollow(root, parts):
+    try:
+        current_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError as error:
+        raise LibraryError(404, 'folder_not_found', 'The destination folder does not exist.') from error
+    except NotADirectoryError as error:
+        raise LibraryError(400, 'not_a_folder', 'The destination path is not a folder.') from error
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.') from error
+        raise _operation_error(error, 'open the music library') from error
+
+    try:
+        for part in parts:
+            next_fd = _open_child_dir_nofollow(current_fd, part)
+            os.close(current_fd)
+            current_fd = next_fd
+    except BaseException:
+        _close_quietly(current_fd)
+        raise
+    return current_fd
+
+
+def _open_child_dir_nofollow(parent_fd, part):
+    try:
+        return os.open(
+            part,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=parent_fd,
+        )
+    except FileNotFoundError as error:
+        raise LibraryError(404, 'folder_not_found', 'The destination folder does not exist.') from error
+    except NotADirectoryError as error:
+        try:
+            is_link = stat.S_ISLNK(os.lstat(part, dir_fd=parent_fd).st_mode)
+        except OSError:
+            is_link = False
+        if is_link:
+            raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.') from error
+        raise LibraryError(400, 'not_a_folder', 'The destination path is not a folder.') from error
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.') from error
+        raise _operation_error(error, f"open folder '{part}'") from error
+
+
+def _create_temp_upload_file(parent_fd):
+    while True:
+        temp_name = f'.phoniebox-upload-{secrets.token_hex(8)}.part'
+        try:
+            temp_fd = os.open(
+                temp_name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            return temp_name, temp_fd
+        except FileExistsError:
+            continue
+
+
+def _unlink_matching_reservation(dir_fd, file_name, identity):
+    try:
+        current = os.stat(file_name, dir_fd=dir_fd, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) == identity:
+            os.unlink(file_name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _cleanup_upload_start(parent_fd, reservation_fd, file_name, temp_name, temp_fd, stream):
+    if stream is not None:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    else:
+        _close_quietly(temp_fd)
+    if temp_name is not None:
+        try:
+            os.unlink(temp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+    if reservation_fd is not None:
+        try:
+            reservation = os.fstat(reservation_fd)
+            _unlink_matching_reservation(
+                parent_fd,
+                file_name,
+                (reservation.st_dev, reservation.st_ino),
+            )
+        except OSError:
+            pass
+        _close_quietly(reservation_fd)
+    _close_quietly(parent_fd)
+
+
+def _rmtree_at(parent_fd, name):
+    dir_fd = os.open(
+        name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        dir_fd=parent_fd,
+    )
+    try:
+        with os.scandir(dir_fd) as entries:
+            items = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        for entry_name, is_dir in items:
+            if is_dir:
+                _rmtree_at(dir_fd, entry_name)
+            else:
+                os.unlink(entry_name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _group_delete_targets(relative_paths):
+    grouped = {}
+    seen = set()
+    for relative_path in relative_paths:
+        parts = _parse_relative_path(relative_path, allow_root=False)
+        if parts in seen:
+            continue
+        seen.add(parts)
+        grouped.setdefault(parts[:-1], []).append((parts, parts[-1], relative_path))
+    return grouped
+
+
+def _inspect_delete_leaf(root, parent_fd, parts, leaf, relative_path):
+    try:
+        st = os.lstat(leaf, dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise _operation_error(error, f"inspect '{relative_path}'") from error
+    if stat.S_ISLNK(st.st_mode):
+        resolved = root.joinpath(*parts).resolve(strict=False)
+        if not _contains_path(root, resolved):
+            raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.')
+    return st
+
+
+def _validate_delete_groups(root, grouped):
+    for parent_parts, items in grouped.items():
+        try:
+            parent_fd = _open_dir_nofollow(root, parent_parts)
+        except LibraryError as error:
+            if error.code == 'folder_not_found':
+                raise LibraryError(
+                    404,
+                    'entry_not_found',
+                    f"'{items[0][2]}' does not exist.",
+                ) from error
+            raise
+        try:
+            for parts, leaf, relative_path in items:
+                try:
+                    _inspect_delete_leaf(root, parent_fd, parts, leaf, relative_path)
+                except FileNotFoundError as error:
+                    raise LibraryError(404, 'entry_not_found', f"'{relative_path}' does not exist.") from error
+        finally:
+            _close_quietly(parent_fd)
+
+
+def _delete_group(root, parent_parts, items):
+    try:
+        parent_fd = _open_dir_nofollow(root, parent_parts)
+    except LibraryError as error:
+        if error.code == 'folder_not_found':
+            return []
+        raise
+    deleted = []
+    try:
+        for parts, leaf, relative_path in items:
+            try:
+                st = _inspect_delete_leaf(root, parent_fd, parts, leaf, relative_path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    os.unlink(leaf, dir_fd=parent_fd)
+                else:
+                    _rmtree_at(parent_fd, leaf)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise _operation_error(error, f"delete '{relative_path}'") from error
+            deleted.append(relative_path)
+    finally:
+        _close_quietly(parent_fd)
+    return deleted
+
+
 class UploadSession:
     """Write one upload to a temporary file and publish it atomically."""
 
-    def __init__(self, target, reservation_fd, temporary_path, stream):
+    def __init__(self, target, dir_fd, file_name, reservation_fd, temp_name, stream):
         self.target = target
         self.relative_path = None
+        self._dir_fd = dir_fd
+        self._file_name = file_name
         self._reservation_fd = reservation_fd
         reservation = os.fstat(reservation_fd)
         self._reservation_identity = (reservation.st_dev, reservation.st_ino)
-        self._temporary_path = temporary_path
+        self._temp_name = temp_name
         self._stream = stream
         self.size = 0
         self._completed = False
@@ -155,11 +357,13 @@ class UploadSession:
     def finish(self):
         try:
             self._stream.flush()
-            os.fsync(self._stream.fileno())
+            stream_fd = self._stream.fileno()
+            os.fsync(stream_fd)
+            os.fchmod(stream_fd, FILE_MODE)
             self._stream.close()
             self._stream = None
 
-            current = os.stat(self.target, follow_symlinks=False)
+            current = os.stat(self._file_name, dir_fd=self._dir_fd, follow_symlinks=False)
             current_identity = (current.st_dev, current.st_ino)
             if current_identity != self._reservation_identity:
                 raise LibraryError(
@@ -168,9 +372,13 @@ class UploadSession:
                     f"'{self.target.name}' was created while the upload was running.",
                 )
 
-            os.chmod(self._temporary_path, 0o666)
-            os.replace(self._temporary_path, self.target)
-            self._temporary_path = None
+            os.replace(
+                self._temp_name,
+                self._file_name,
+                src_dir_fd=self._dir_fd,
+                dst_dir_fd=self._dir_fd,
+            )
+            self._temp_name = None
             self._completed = True
         except LibraryError:
             self.abort()
@@ -189,30 +397,26 @@ class UploadSession:
                 pass
             self._stream = None
 
-        if self._temporary_path is not None:
+        if self._temp_name is not None and self._dir_fd is not None:
             try:
-                self._temporary_path.unlink(missing_ok=True)
+                os.unlink(self._temp_name, dir_fd=self._dir_fd)
             except OSError:
                 pass
-            self._temporary_path = None
+            self._temp_name = None
 
-        if not self._completed:
-            try:
-                current = os.stat(self.target, follow_symlinks=False)
-                current_identity = (current.st_dev, current.st_ino)
-                if current_identity == self._reservation_identity:
-                    self.target.unlink()
-            except (FileNotFoundError, OSError):
-                pass
+        if not self._completed and self._dir_fd is not None:
+            _unlink_matching_reservation(
+                self._dir_fd,
+                self._file_name,
+                self._reservation_identity,
+            )
         self._close_reservation()
 
     def _close_reservation(self):
-        if self._reservation_fd is not None:
-            try:
-                os.close(self._reservation_fd)
-            except OSError:
-                pass
-            self._reservation_fd = None
+        _close_quietly(self._reservation_fd)
+        self._reservation_fd = None
+        _close_quietly(self._dir_fd)
+        self._dir_fd = None
 
 
 class MusicLibrary:
@@ -251,53 +455,58 @@ class MusicLibrary:
     def start_upload(self, folder, file_name):
         file_name = _validate_name(file_name, file_name=True)
         _validate_file_type(file_name)
-        parent = self._directory(folder)
-        target = parent / file_name
+        parts = _parse_relative_path(folder, allow_root=True)
+        root = self.root
+        target = root.joinpath(*parts, file_name)
+        parent_fd = _open_dir_nofollow(root, parts)
 
+        reservation_fd = None
+        temp_name = None
+        temp_fd = None
+        stream = None
         try:
-            reservation_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-        except FileExistsError as error:
-            raise LibraryError(
-                409,
-                'duplicate_name',
-                f"'{file_name}' already exists in this folder.",
-            ) from error
-        except OSError as error:
-            raise _operation_error(error, f"reserve '{file_name}'") from error
-
-        temporary_path = None
-        try:
-            temporary_fd, temporary_name = tempfile.mkstemp(
-                prefix='.phoniebox-upload-',
-                suffix='.part',
-                dir=parent,
-            )
-            temporary_path = Path(temporary_name)
-            stream = os.fdopen(temporary_fd, 'wb')
-            session = UploadSession(target, reservation_fd, temporary_path, stream)
-            session.relative_path = target.relative_to(self.root).as_posix()
-            return session
-        except OSError as error:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
-            reservation = os.fstat(reservation_fd)
-            reservation_identity = (reservation.st_dev, reservation.st_ino)
             try:
-                current = os.stat(target, follow_symlinks=False)
-                if (current.st_dev, current.st_ino) == reservation_identity:
-                    target.unlink()
-            except OSError:
-                pass
-            finally:
-                os.close(reservation_fd)
-            raise _operation_error(error, f"start upload for '{file_name}'") from error
+                reservation_fd = os.open(
+                    file_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    FILE_MODE,
+                    dir_fd=parent_fd,
+                )
+            except FileExistsError as error:
+                raise LibraryError(
+                    409,
+                    'duplicate_name',
+                    f"'{file_name}' already exists in this folder.",
+                ) from error
+            except OSError as error:
+                raise _operation_error(error, f"reserve '{file_name}'") from error
+
+            temp_name, temp_fd = _create_temp_upload_file(parent_fd)
+            stream = os.fdopen(temp_fd, 'wb')
+            session = UploadSession(target, parent_fd, file_name, reservation_fd, temp_name, stream)
+            session.relative_path = target.relative_to(root).as_posix()
+            return session
+        except BaseException as error:
+            _cleanup_upload_start(parent_fd, reservation_fd, file_name, temp_name, temp_fd, stream)
+            if isinstance(error, OSError):
+                raise _operation_error(error, f"start upload for '{file_name}'") from error
+            raise
 
     def create_folder(self, parent, name):
         name = _validate_name(name)
-        target = self._directory(parent) / name
+        parts = _parse_relative_path(parent, allow_root=True)
+        root = self.root
+        target = root.joinpath(*parts, name)
+        parent_fd = _open_dir_nofollow(root, parts)
+        child_fd = None
         try:
-            target.mkdir(mode=0o777)
-            target.chmod(0o777)
+            os.mkdir(name, DIR_MODE, dir_fd=parent_fd)
+            child_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=parent_fd,
+            )
+            os.fchmod(child_fd, DIR_MODE)
         except FileExistsError as error:
             raise LibraryError(
                 409,
@@ -306,7 +515,10 @@ class MusicLibrary:
             ) from error
         except OSError as error:
             raise _operation_error(error, f"create folder '{name}'") from error
-        return target.relative_to(self.root).as_posix()
+        finally:
+            _close_quietly(child_fd)
+            _close_quietly(parent_fd)
+        return target.relative_to(root).as_posix()
 
     def list_entries(self, folder):
         root = self.root
@@ -349,32 +561,11 @@ class MusicLibrary:
             )
 
         root = self.root
-        targets = {}
-        for relative_path in relative_paths:
-            parts = _parse_relative_path(relative_path, allow_root=False)
-            candidate = root.joinpath(*parts)
-            try:
-                candidate.lstat()
-            except FileNotFoundError as error:
-                raise LibraryError(404, 'entry_not_found', f"'{relative_path}' does not exist.") from error
-
-            resolved = candidate.resolve(strict=False)
-            if not _contains_path(root, resolved):
-                raise LibraryError(400, 'invalid_path', 'The library path must stay within the music library.')
-            targets[candidate] = relative_path
-
+        grouped = _group_delete_targets(relative_paths)
+        _validate_delete_groups(root, grouped)
         deleted = []
-        for target in sorted(targets, key=lambda path: len(path.parts), reverse=True):
-            try:
-                if target.is_symlink() or not target.is_dir():
-                    target.unlink()
-                else:
-                    shutil.rmtree(target)
-            except FileNotFoundError:
-                continue
-            except OSError as error:
-                raise _operation_error(error, f"delete '{targets[target]}'") from error
-            deleted.append(targets[target])
+        for parent_parts in sorted(grouped, key=len, reverse=True):
+            deleted.extend(_delete_group(root, parent_parts, grouped[parent_parts]))
         return deleted
 
     def update(self):
