@@ -51,15 +51,22 @@ import logging
 import re
 import requests
 
-from jukebox.library import resolve_library_path
+from urllib.parse import urljoin, urlsplit
+
+from jukebox.library import LibraryError, resolve_library_path
+from jukebox.urlvalidation import validate_public_http_url
 
 from typing import (List)
 
 logger = logging.getLogger('jb.plgen')
 
+PODCAST_TIMEOUT_SECONDS = 10
+MAX_PODCAST_REDIRECTS = 5
+MAX_PODCAST_BYTES = 5 * 1024 * 1024
+
 # From .xml podcasts, need to parse out these strings:
 # '<enclosure url="https://podcast-mp3.dradio.de/podcast/2020/07/19/balzen_flirten_liebhaben_wie_tiere_fuer_nachwuchs_drk_20200719_0730_0126ac2f.mp3" length="19204101" type="audio/mpeg"/>'  # noqa: E501
-enclosure_re = re.compile(r'.*enclosure.*url="([^"]*)"')
+enclosure_re = re.compile(r'<enclosure\b[^<>]*\burl="([^"]*)"')
 
 TYPE_FILE = 0
 TYPE_DIR = 1
@@ -89,29 +96,87 @@ class PlaylistEntry:
         return self._type
 
 
+def _read_podcast_body(response, url):
+    buf = bytearray()
+    for chunk in response.iter_content(chunk_size=65536):
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > MAX_PODCAST_BYTES:
+            logger.error(f"Podcast feed from '{url}' exceeded {MAX_PODCAST_BYTES} bytes")
+            return None
+    return buf.decode(response.encoding or 'utf-8')
+
+
+def _fetch_podcast_body(url):
+    current_url = validate_public_http_url(url)
+    for attempt in range(MAX_PODCAST_REDIRECTS + 1):
+        response = requests.get(
+            current_url,
+            timeout=PODCAST_TIMEOUT_SECONDS,
+            allow_redirects=False,
+            stream=True,
+        )
+        try:
+            headers = response.headers or {}
+            location = headers.get('location') or headers.get('Location')
+            if response.status_code in (301, 302, 303, 307, 308) and location:
+                if attempt >= MAX_PODCAST_REDIRECTS:
+                    break
+                current_url = validate_public_http_url(urljoin(current_url, location))
+                continue
+            if response.status_code != 200:
+                logger.error(f"Got error code {response.status_code} fetching from '{current_url}'")
+                return None
+            return _read_podcast_body(response, current_url)
+        finally:
+            close = getattr(response, 'close', None)
+            if callable(close):
+                close()
+    logger.error(f"Too many redirects fetching from '{url}'")
+    return None
+
+
 def decode_podcast_core(url, playlist):
     # Example url:
     # url = 'http://www.kakadu.de/podcast-kakadu.2730.de.podcast.xml'
     # url = 'https://www1.wdr.de/mediathek/audio/hoerspiel-speicher/wdr_hoerspielspeicher150.podcast'
     # url = 'https://feeds.simplecast.com/BqbsxVfO'
-
     try:
-        r = requests.get(url)
+        body = _fetch_podcast_body(url)
     except Exception as e:
         logger.error(f"Get URL: {e.__class__.__name__}: {e}")
         return
-    if r.status_code != 200:
-        logger.error(f"Got error code {r.status_code} fetching from '{url}'")
-    er = enclosure_re.findall(r.content.decode(r.encoding or 'utf-8'))
+    if body is None:
+        return
+    er = enclosure_re.findall(body)
     if len(er) == 0:
         logger.error(f"Zero file entries in parsed content from '{url}'")
+    host_cache = {}
     for exp in er:
-        # print(f"{exp}")
+        try:
+            validate_public_http_url(exp, host_cache)
+        except ValueError as e:
+            logger.warning(f"Skipping unsafe podcast enclosure URL '{exp}': {e}")
+            continue
         playlist.append(PlaylistEntry(TYPE_PODCAST, exp, exp))
 
 
-def decode_podcast(filename: str, path, playlist):
+def _resolve_contained_path(target, base_path):
+    raw = os.fspath(target)
+    if isinstance(raw, str) and ('\x00' in raw or '\\' in raw or raw.startswith('~')):
+        raise LibraryError(400, 'invalid_path', 'The library path contains invalid characters.')
+    return resolve_library_path(base_path, raw, allow_root=False, require_exists=True)
+
+
+def decode_podcast(filename: str, path, playlist, base_path=None):
     logger.debug(f"Decode podcast: '{filename}'")
+    if base_path is not None:
+        try:
+            filename = str(_resolve_contained_path(filename, base_path))
+        except (LibraryError, OSError, TypeError) as e:
+            logger.warning(f"Skipping unsafe podcast file '{filename}': {e}")
+            return
     with open(filename) as f:
         for line in f:
             line = line.strip()
@@ -125,6 +190,11 @@ def decode_livestream(filename: os.DirEntry, path, playlist):
         for line in f:
             line = line.strip()
             if len(line) > 0 and not line.startswith('#'):
+                try:
+                    validate_public_http_url(line)
+                except ValueError as e:
+                    logger.warning(f"Skipping unsafe livestream URL '{line}': {e}")
+                    continue
                 playlist.append(PlaylistEntry(TYPE_STREAM, line, line))
 
 
@@ -132,20 +202,51 @@ def decode_musicfile(filename: os.DirEntry, path, playlist):
     playlist.append(PlaylistEntry(TYPE_FILE, filename.name, os.path.normpath(os.path.join(path, filename.name))))
 
 
-def decode_m3u(filename: os.DirEntry, path, playlist: List[PlaylistEntry]):
+def _append_m3u_entry(line: str, path, effective_base, playlist: List[PlaylistEntry]):
+    try:
+        parsed = urlsplit(line)
+    except ValueError as e:
+        logger.warning(f"Skipping malformed M3U entry '{line}': {e}")
+        return
+
+    scheme = parsed.scheme.lower()
+    if scheme in ('http', 'https'):
+        if parsed.path.lower().endswith(('.xml', '.podcast')):
+            decode_podcast_core(line, playlist)
+            return
+        try:
+            validate_public_http_url(line)
+        except ValueError as e:
+            logger.warning(f"Skipping unsafe M3U URL '{line}': {e}")
+            return
+        playlist.append(PlaylistEntry(TYPE_STREAM, line, line))
+        return
+
+    if '://' in line or scheme == 'file':
+        logger.warning(f"Skipping unsupported M3U URI '{line}'")
+        return
+
+    if '\x00' in line or '\\' in line or line.startswith('~'):
+        logger.warning(f"Skipping unsafe M3U entry '{line}'")
+        return
+    candidate = os.path.join(path, line)
+    try:
+        resolved = resolve_library_path(effective_base, candidate, allow_root=False, require_exists=True)
+    except (LibraryError, OSError) as e:
+        logger.warning(f"Skipping unsafe M3U entry '{line}': {e}")
+        return
+    playlist.append(PlaylistEntry(TYPE_FILE, line, str(resolved)))
+
+
+def decode_m3u(filename: os.DirEntry, path, playlist: List[PlaylistEntry], base_path=None):
     logger.debug(f"Decode M3U '{filename.path}'. Replacing current (sub-)folder playlist")
     playlist.clear()
+    effective_base = path if base_path is None else base_path
     with open(filename.path) as f:
         for line in f:
             line = line.strip()
             if len(line) > 0 and not line.startswith('#'):
-                # TODO: Improve Podcast / URL detection
-                if line.endswith(".xml") or line.endswith(".podcast"):
-                    decode_podcast(line, path, playlist)
-                elif line.startswith('http://') or line.startswith('https://') or line.startswith('ftp://'):
-                    playlist.append(PlaylistEntry(TYPE_STREAM, line, line))
-                else:
-                    playlist.append(PlaylistEntry(TYPE_FILE, line, os.path.normpath(os.path.join(path, line))))
+                _append_m3u_entry(line, path, effective_base, playlist)
     # Returning True stops further processing on this directory
     return True
 
@@ -203,11 +304,13 @@ class PlaylistCollector:
         logger.debug(f"Exclusion regex: '{PlaylistCollector._exclude_str}'")
 
         # Special handlers are processed top-down, allowing specialization of file-endings
-        self.special_handlers = {'livestream.txt': decode_livestream,
-                                 'podcast.txt': decode_podcast,
-                                 # Ignore all other .txt files
-                                 '.txt': lambda _f, _p, _l: None,
-                                 '.m3u': decode_m3u}
+        self.special_handlers = {
+            'livestream.txt': decode_livestream,
+            'podcast.txt': lambda f, p, pl: decode_podcast(f, p, pl, base_path=self._music_library_base_path),
+            # Ignore all other .txt files
+            '.txt': lambda _f, _p, _l: None,
+            '.m3u': lambda f, p, pl: decode_m3u(f, p, pl, base_path=self._music_library_base_path),
+        }
         self.default_handler = decode_musicfile
 
     @classmethod
@@ -228,6 +331,13 @@ class PlaylistCollector:
         cls._exclude_str = '.*\\.((' + ')|('.join(cls._exclude_endings) + '))$'
         cls._exclude_re = re.compile(cls._exclude_str, re.IGNORECASE)
 
+    def _entry_within_library(self, entry_path) -> bool:
+        try:
+            resolve_library_path(self._music_library_base_path, str(entry_path), allow_root=False)
+        except (LibraryError, OSError):
+            return False
+        return True
+
     def _get_directory_content(self, path='.') -> List[PlaylistEntry]:
         content: List[PlaylistEntry] = list()
         dirs = []
@@ -241,6 +351,8 @@ class PlaylistCollector:
             )
         )
         for f in os.scandir(self._folder):
+            if not self._entry_within_library(f.path):
+                continue
             if f.is_dir(follow_symlinks=True):
                 dirs.append(f)
             if self._is_valid(f):
@@ -309,7 +421,7 @@ class PlaylistCollector:
         # But I want the directory list to be ordered. And it works :-)
         recursive_playlist = []
         dir_list = []
-        for directories, _, filenames in os.walk(path, followlinks=True):
+        for directories, _, filenames in os.walk(path, followlinks=False):
             dir_list.append(directories)
         dir_list = [d for d in dir_list]
         for d in sorted(dir_list, key=lambda x: x.casefold()):
