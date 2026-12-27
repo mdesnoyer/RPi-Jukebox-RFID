@@ -27,6 +27,24 @@ _jukebox_core_install_settings() {
   print_lc "  Register Jukebox settings"
   cp -f "${INSTALLATION_PATH}/resources/default-settings/jukebox.default.yaml" "${SETTINGS_PATH}/jukebox.yaml"
   cp -f "${INSTALLATION_PATH}/resources/default-settings/logger.default.yaml" "${SETTINGS_PATH}/logger.yaml"
+  unset GENERATED_API_TOKEN
+  if [[ -L "${SETTINGS_PATH}/api_token" ]]; then
+    exit_on_error "Refusing to write API token to symlink ${SETTINGS_PATH}/api_token"
+  fi
+  if [[ ! -f "${SETTINGS_PATH}/api_token" ]]; then
+    local generated_token
+    generated_token=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))") \
+      || exit_on_error "Could not generate the API token"
+    if [[ -z "${generated_token}" ]]; then
+      exit_on_error "Could not generate the API token"
+    fi
+    (
+      umask 077
+      printf '%s\n' "${generated_token}" > "${SETTINGS_PATH}/api_token"
+    ) || exit_on_error "Could not write the API token"
+    chmod 0600 "${SETTINGS_PATH}/api_token"
+    GENERATED_API_TOKEN="${generated_token}"
+  fi
 }
 
 _jukebox_core_register_as_service() {
@@ -56,6 +74,7 @@ _jukebox_core_check() {
 
     verify_files_chown "${CURRENT_USER}" "${CURRENT_USER_GROUP}" "${SETTINGS_PATH}/jukebox.yaml"
     verify_files_chown "${CURRENT_USER}" "${CURRENT_USER_GROUP}" "${SETTINGS_PATH}/logger.yaml"
+    verify_files_exists "${SETTINGS_PATH}/api_token"
 
     verify_files_chown root root "${SYSTEMD_USR_PATH}/jukebox-daemon.service"
 

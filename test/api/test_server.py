@@ -151,7 +151,7 @@ def test_broker_subscribe_all_unsubscribe_and_revoke():
     assert broker.cache['volume.level'] == 13
 
 
-def test_api_server_thread_lifecycle_and_stable_subscription():
+def test_api_server_thread_lifecycle_and_stable_subscription(tmp_path):
     port_socket = socket.socket()
     port_socket.bind(('127.0.0.1', 0))
     port = port_socket.getsockname()[1]
@@ -162,7 +162,8 @@ def test_api_server_thread_lifecycle_and_stable_subscription():
     publish_server = publishing_server.PublishServer()
     publish_server.start()
     publisher = publishing_server.Publisher()
-    server = ApiServer(bind_address='127.0.0.1', port=port)
+    token_file = tmp_path / 'api_token'
+    server = ApiServer(bind_address='127.0.0.1', port=port, token_file=token_file)
     try:
         server.start_and_wait()
         with urllib.request.urlopen(
@@ -183,9 +184,11 @@ def test_api_server_thread_lifecycle_and_stable_subscription():
             time.sleep(0.01)
 
         async def read_snapshot():
-            websocket = await tornado.websocket.websocket_connect(
+            request = tornado.httpclient.HTTPRequest(
                 f'ws://127.0.0.1:{port}/api/v1/events',
+                headers={'Authorization': f'Bearer {server.auth_token}'},
             )
+            websocket = await tornado.websocket.websocket_connect(request)
             websocket.write_message(json.dumps({
                 'type': 'subscribe',
                 'topics': ['core'],
@@ -257,6 +260,7 @@ class ApiHandlerTest(tornado.testing.AsyncHTTPTestCase):
         start = self.fetch(
             '/api/v1/spotify/oauth/start',
             method='POST',
+            headers={'Content-Type': 'application/json'},
             body=b'',
         )
         assert json.loads(start.body) == {
@@ -471,6 +475,7 @@ class ApiHandlerTest(tornado.testing.AsyncHTTPTestCase):
         refresh_response = self.fetch(
             '/api/v1/library/refresh',
             method='POST',
+            headers={'Content-Type': 'application/json'},
             body=b'',
         )
         assert refresh_response.code == 200

@@ -15,6 +15,11 @@ import tornado.websocket
 
 import jukebox.cfghandler
 import jukebox.publishing.server as publishing
+from jukebox.api.auth import (
+    DEFAULT_TOKEN_FILE,
+    is_authorized,
+    load_or_create_api_token,
+)
 from jukebox.library import (
     LibraryError,
     MAX_UPLOAD_SIZE,
@@ -100,12 +105,33 @@ class EventBroker:
             future.add_done_callback(lambda completed: completed.exception())
 
 
-class HealthHandler(tornado.web.RequestHandler):
+class _AuthMixin:
+    requires_auth = True
+
+    def prepare(self):
+        super().prepare()
+        if self._finished or not self.requires_auth:
+            return
+        if not is_authorized(
+            self.request.headers.get('Authorization'),
+            self.settings.get('auth_token'),
+        ):
+            self.set_status(401)
+            self.set_header('WWW-Authenticate', 'Basic realm="Phoniebox", charset="UTF-8"')
+            self.finish({'error': {
+                'code': 'unauthorized',
+                'message': 'Authentication required.',
+            }})
+
+
+class HealthHandler(_AuthMixin, tornado.web.RequestHandler):
+    requires_auth = False
+
     def get(self):
         self.write({'status': 'ok'})
 
 
-class JsonErrorHandler(tornado.web.RequestHandler):
+class JsonErrorHandler(_AuthMixin, tornado.web.RequestHandler):
     """Return predictable JSON errors for API handlers."""
 
     def write_error(self, status_code, **kwargs):
@@ -120,16 +146,25 @@ class JsonErrorHandler(tornado.web.RequestHandler):
         self.set_status(error.status)
         self.finish({'error': {'code': error.code, 'message': error.message}})
 
+    def require_json_content_type(self):
+        content_type = self.request.headers.get('Content-Type', '')
+        media_type = content_type.split(';', 1)[0].strip().lower()
+        if media_type != 'application/json':
+            raise LibraryError(400, 'invalid_content_type', 'Content-Type must be application/json.')
+
     def finish_service_error(self, error, default_status=502):
         self.set_status(error.status or default_status)
         self.finish({'error': {'code': error.code, 'message': str(error)}})
 
 
 @tornado.web.stream_request_body
-class RpcHandler(tornado.web.RequestHandler):
+class RpcHandler(_AuthMixin, tornado.web.RequestHandler):
     def prepare(self):
         self._body = bytearray()
         self._body_too_large = False
+        super().prepare()
+        if self._finished:
+            return
         content_length = self.request.headers.get('Content-Length')
         if content_length is not None:
             try:
@@ -138,7 +173,7 @@ class RpcHandler(tornado.web.RequestHandler):
                 pass
 
     def data_received(self, chunk):
-        if self._body_too_large:
+        if self._finished or self._body_too_large:
             return
         if len(self._body) + len(chunk) > MAX_MESSAGE_SIZE:
             self._body.clear()
@@ -147,6 +182,8 @@ class RpcHandler(tornado.web.RequestHandler):
         self._body.extend(chunk)
 
     async def post(self):
+        if self._finished:
+            return
         if self._body_too_large:
             self.set_status(413)
             self.finish({'error': 'Request body exceeds 1 MiB.'})
@@ -187,6 +224,9 @@ class StreamingJsonHandler(JsonErrorHandler):
     def prepare(self):
         self._body = bytearray()
         self._body_too_large = False
+        super().prepare()
+        if self._finished:
+            return
         content_length = self.request.headers.get('Content-Length')
         if content_length is None:
             return
@@ -196,7 +236,7 @@ class StreamingJsonHandler(JsonErrorHandler):
             pass
 
     def data_received(self, chunk):
-        if self._body_too_large:
+        if self._finished or self._body_too_large:
             return
         if len(self._body) + len(chunk) > MAX_MESSAGE_SIZE:
             self._body.clear()
@@ -215,10 +255,7 @@ class StreamingJsonHandler(JsonErrorHandler):
         return True
 
     def json_body(self):
-        content_type = self.request.headers.get('Content-Type', '')
-        media_type = content_type.split(';', 1)[0].strip().lower()
-        if media_type != 'application/json':
-            raise LibraryError(400, 'invalid_content_type', 'Content-Type must be application/json.')
+        self.require_json_content_type()
         try:
             body = json.loads(self._body)
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -235,7 +272,8 @@ class LibraryUploadHandler(JsonErrorHandler):
         self.upload = None
 
     def prepare(self):
-        if self.request.method != 'PUT':
+        super().prepare()
+        if self._finished or self.request.method != 'PUT':
             return
         content_length = self.request.headers.get('Content-Length')
         if content_length is not None:
@@ -306,7 +344,7 @@ class LibraryFolderHandler(StreamingJsonHandler):
         self.executor = executor
 
     async def post(self):
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             body = self.json_body()
@@ -332,6 +370,8 @@ class LibraryEntriesHandler(StreamingJsonHandler):
         self.executor = executor
 
     async def get(self):
+        if self._finished:
+            return
         try:
             folder = self.get_query_argument('folder')
             entries = await tornado.ioloop.IOLoop.current().run_in_executor(
@@ -352,7 +392,7 @@ class LibraryEntriesHandler(StreamingJsonHandler):
         self.write({'entries': entries})
 
     async def delete(self):
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             paths = self.json_body().get('paths')
@@ -374,6 +414,7 @@ class LibraryRefreshHandler(JsonErrorHandler):
 
     async def post(self):
         try:
+            self.require_json_content_type()
             update_id = await tornado.ioloop.IOLoop.current().run_in_executor(
                 self.executor,
                 self.library.update,
@@ -414,6 +455,11 @@ class SpotifyAuthorizationHandler(JsonErrorHandler):
     def post(self):
         from components.player.spotify import SpotifyError
 
+        try:
+            self.require_json_content_type()
+        except LibraryError as error:
+            self.finish_library_error(error)
+            return
         if self.spotify_service is None:
             self.finish_service_error(SpotifyError(
                 'The Spotify integration is not available.',
@@ -440,7 +486,7 @@ class SpotifyAuthorizationCompletionHandler(StreamingJsonHandler):
     async def post(self):
         from components.player.spotify import SpotifyError
 
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         if self.spotify_service is None:
             self.finish_service_error(SpotifyError(
@@ -483,6 +529,8 @@ class SpotifyLibraryHandler(StreamingJsonHandler):
         return self.spotify_service.library
 
     def get(self):
+        if self._finished:
+            return
         from components.player.spotify import SpotifyError
 
         try:
@@ -493,7 +541,7 @@ class SpotifyLibraryHandler(StreamingJsonHandler):
     async def put(self):
         from components.player.spotify import SpotifyError
 
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             mode = self.json_body().get('mode')
@@ -516,7 +564,7 @@ class SpotifyLibraryItemsHandler(SpotifyLibraryHandler):
     async def post(self):
         from components.player.spotify import SpotifyError
 
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             link = self.json_body().get('link')
@@ -537,7 +585,7 @@ class SpotifyLibraryItemsHandler(SpotifyLibraryHandler):
     async def delete(self):
         from components.player.spotify import SpotifyError
 
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             body = self.json_body()
@@ -566,7 +614,9 @@ class SpotifyLibraryItemsHandler(SpotifyLibraryHandler):
         self.write(state)
 
 
-class SpotifyCallbackHandler(tornado.web.RequestHandler):
+class SpotifyCallbackHandler(_AuthMixin, tornado.web.RequestHandler):
+    requires_auth = False
+
     def initialize(self, spotify_service, executor):
         self.spotify_service = spotify_service
 
@@ -629,7 +679,7 @@ class SpotifyCallbackHandler(tornado.web.RequestHandler):
         )
 
 
-class EventsHandler(tornado.websocket.WebSocketHandler):
+class EventsHandler(_AuthMixin, tornado.websocket.WebSocketHandler):
     def initialize(self, broker):
         self.broker = broker
         self.subscriptions = set()
@@ -674,6 +724,7 @@ def make_application(
     library=None,
     library_executor=None,
     spotify_service=None,
+    auth_token=None,
 ):
     if library is None:
         library = create_music_library()
@@ -736,6 +787,7 @@ def make_application(
         ],
         rpc_executor=executor,
         rpc_processor=rpc_processor,
+        auth_token=auth_token,
         websocket_max_message_size=MAX_MESSAGE_SIZE,
         websocket_ping_interval=PING_INTERVAL_SECONDS,
         websocket_ping_timeout=PING_TIMEOUT_SECONDS,
@@ -745,10 +797,32 @@ def make_application(
 class ApiServer(threading.Thread):
     """Run the browser API on an isolated Tornado I/O loop."""
 
-    def __init__(self, bind_address=None, port=None):
+    def __init__(self, bind_address=None, port=None, auth_enabled=None, auth_token=None, token_file=None):
         super().__init__(name='ApiServer', daemon=True)
         self.bind_address = bind_address or cfg.getn('api', 'bind_address', default='127.0.0.1')
         self.port = port if port is not None else cfg.getn('api', 'port', default=5556)
+        if auth_token is not None:
+            if not isinstance(auth_token, str):
+                raise ValueError('auth_token must be a string.')
+            stripped = auth_token.strip()
+            if not stripped:
+                if auth_enabled is False:
+                    self.auth_token = None
+                else:
+                    raise ValueError('auth_token must be non-empty unless auth_enabled is False.')
+            else:
+                self.auth_token = stripped
+        else:
+            enabled = cfg.getn('api', 'auth_enabled', default=True) if auth_enabled is None else auth_enabled
+            if enabled:
+                resolved_file = (
+                    cfg.getn('api', 'token_file', default=DEFAULT_TOKEN_FILE)
+                    if token_file is None
+                    else token_file
+                )
+                self.auth_token = load_or_create_api_token(resolved_file)
+            else:
+                self.auth_token = None
         self.broker = EventBroker()
         self._ready = threading.Event()
         self._startup_error = None
@@ -776,6 +850,7 @@ class ApiServer(threading.Thread):
                 self.broker,
                 self._executor,
                 library_executor=self._library_executor,
+                auth_token=self.auth_token,
             )
             self._http_server = tornado.httpserver.HTTPServer(
                 application,

@@ -10,6 +10,8 @@ import urllib.error
 import urllib.request
 from typing import (List, Dict, Optional)
 
+from jukebox.api.auth import load_local_api_token
+
 DEFAULT_ADDRESS = 'http://localhost:5556/api/v1/rpc'
 DEFAULT_TIMEOUT = 10
 
@@ -17,7 +19,7 @@ DEFAULT_TIMEOUT = 10
 class RpcClient:
     def __init__(self, address: str = DEFAULT_ADDRESS, *,
                  default_ignore_response: bool = False, default_ignore_errors: bool = False,
-                 timeout: float = DEFAULT_TIMEOUT, logger=None):
+                 timeout: float = DEFAULT_TIMEOUT, logger=None, auth_token: Optional[str] = None):
         """
         :param address: URL of the RPC endpoint, e.g. ``http://localhost:5556/api/v1/rpc``
         :param timeout: Seconds to wait for the response
@@ -33,6 +35,7 @@ class RpcClient:
         self.default_ignore_response = default_ignore_response
         self.timeout = timeout
         self._address = address
+        self._auth_token = load_local_api_token(url=address) if auth_token is None else auth_token
         self.logger.debug(f"RPC Client initialized on '{address}'")
 
     @property
@@ -40,10 +43,13 @@ class RpcClient:
         return self._address
 
     def _post(self, request) -> dict:
+        headers = {'Content-Type': 'application/json'}
+        if self._auth_token:
+            headers['Authorization'] = f'Bearer {self._auth_token}'
         http_request = urllib.request.Request(
             self._address,
             data=json.dumps(request).encode('utf-8'),
-            headers={'Content-Type': 'application/json'},
+            headers=headers,
             method='POST',
         )
         try:

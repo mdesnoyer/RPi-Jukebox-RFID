@@ -11,9 +11,11 @@ import asyncio
 import json
 import logging
 
+import tornado.httpclient
 import tornado.websocket
 
 import misc.loggingext
+from jukebox.api.auth import load_local_api_token
 
 logger = misc.loggingext.configure_default(logging.WARNING)
 topic_width = 40
@@ -33,8 +35,14 @@ def format_message(message):
     return f"{message.get('topic'):{topic_width}}: {payload}"
 
 
-async def sniff(url, topics):
-    websocket = await tornado.websocket.websocket_connect(url)
+async def sniff(url, topics, auth_token=None):
+    token = load_local_api_token(url=url) if auth_token is None else auth_token
+    target = (
+        tornado.httpclient.HTTPRequest(url, headers={'Authorization': f'Bearer {token}'})
+        if token
+        else url
+    )
+    websocket = await tornado.websocket.websocket_connect(target)
     websocket.write_message(json.dumps({'type': 'subscribe', 'topics': topics}))
     while True:
         message = await websocket.read_message()

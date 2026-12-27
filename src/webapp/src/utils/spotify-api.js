@@ -34,6 +34,7 @@ const getSpotifyStatus = () => spotifyRequest();
 
 const startSpotifyAuthorization = () => spotifyRequest('/oauth/start', {
   method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
 });
 
 const completeSpotifyAuthorization = (redirectUrl) => spotifyRequest('/oauth/complete', {

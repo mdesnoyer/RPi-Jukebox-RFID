@@ -40,6 +40,7 @@
 
 #include <ctype.h>
 #include <getopt.h>
+#include <limits.h>
 #include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,10 @@
 #define MAX_REQEST_STRLEN  (MAX_STRLEN * 16)
 #define MAX_HTTP_STRLEN  (MAX_REQEST_STRLEN * 2)
 #define MAX_PARAMS 16
+#define MAX_TOKEN_STRLEN 512
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 #define DEFAULT_ADDRESS "http://localhost:5556/api/v1/rpc"
 #define TIMEOUT_SECONDS 10
 int g_verbose = 0;
@@ -171,11 +176,125 @@ int send_all(int sock, const char * data, size_t len)
 }
 
 
+static int is_loopback_host(const char * host)
+{
+    return strcasecmp(host, "localhost") == 0
+        || strcmp(host, "127.0.0.1") == 0
+        || strcmp(host, "::1") == 0
+        || strcmp(host, "[::1]") == 0;
+}
+
+
+static int copy_trimmed_token(const char * start, size_t len, char * out, size_t out_size)
+{
+    while (len > 0 && isspace((unsigned char)start[0]))
+    {
+        start++;
+        len--;
+    }
+    while (len > 0 && isspace((unsigned char)start[len - 1]))
+    {
+        len--;
+    }
+    if (len >= out_size)
+    {
+        return -1;
+    }
+    memcpy(out, start, len);
+    out[len] = '\0';
+    return 0;
+}
+
+
+/* Returns 0 on success (out may stay empty), or -1 if JUKEBOX_API_TOKEN is invalid. */
+static int load_api_token(const char * host, char * out, size_t out_size)
+{
+    const char * env_token = getenv("JUKEBOX_API_TOKEN");
+    char exe_path[PATH_MAX];
+    char token_path[PATH_MAX + 64];
+    char raw[MAX_TOKEN_STRLEN];
+    char * slash;
+    ssize_t exe_len;
+    size_t read_len;
+    int path_len;
+    FILE * fp;
+
+    out[0] = '\0';
+    if (env_token != NULL)
+    {
+        if (strchr(env_token, '\r') != NULL || strchr(env_token, '\n') != NULL)
+        {
+            fprintf(stderr, "Invalid JUKEBOX_API_TOKEN: must not contain CR or LF characters\n");
+            return -1;
+        }
+        if (copy_trimmed_token(env_token, strlen(env_token), out, out_size) != 0)
+        {
+            fprintf(stderr, "Invalid JUKEBOX_API_TOKEN: token exceeds maximum length\n");
+            return -1;
+        }
+        if (out[0] != '\0')
+        {
+            return 0;
+        }
+    }
+
+    if (!is_loopback_host(host))
+    {
+        return 0;
+    }
+    exe_len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (exe_len <= 0 || (size_t)exe_len >= sizeof(exe_path))
+    {
+        return 0;
+    }
+    exe_path[exe_len] = '\0';
+    slash = strrchr(exe_path, '/');
+    if (slash == NULL)
+    {
+        return 0;
+    }
+    *slash = '\0';
+    path_len = snprintf(token_path, sizeof(token_path), "%s/../../shared/settings/api_token", exe_path);
+    if (path_len < 0 || (size_t)path_len >= sizeof(token_path))
+    {
+        return 0;
+    }
+    fp = fopen(token_path, "r");
+    if (fp == NULL)
+    {
+        return 0;
+    }
+    read_len = fread(raw, 1, sizeof(raw) - 1, fp);
+    if (ferror(fp) || (read_len == sizeof(raw) - 1 && fgetc(fp) != EOF))
+    {
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+    if (memchr(raw, '\0', read_len) != NULL)
+    {
+        return 0;
+    }
+    while (read_len > 0 && (raw[read_len - 1] == '\r' || raw[read_len - 1] == '\n'))
+    {
+        read_len--;
+    }
+    if (memchr(raw, '\r', read_len) != NULL || memchr(raw, '\n', read_len) != NULL)
+    {
+        return 0;
+    }
+    (void)copy_trimmed_token(raw, read_len, out, out_size);
+    return 0;
+}
+
+
 int send_http_request_and_wait_response(char * request, int request_len, char * response, int max_response_len, char * address)
 {
     char http_request[MAX_HTTP_STRLEN];
     char http_response[MAX_HTTP_STRLEN];
+    char api_token[MAX_TOKEN_STRLEN];
     char * body;
+    int has_token;
     int http_request_len;
     int received = 0;
     int status = 0;
@@ -184,6 +303,8 @@ int send_http_request_and_wait_response(char * request, int request_len, char * 
     t_url url;
 
     if (parse_url(address, &url) != 0) return -1;
+    if (load_api_token(url.host, api_token, sizeof(api_token)) != 0) return -2;
+    has_token = (api_token[0] != '\0');
 
     sock = connect_to_host(&url);
     if (sock == -1) return -1;
@@ -191,17 +312,33 @@ int send_http_request_and_wait_response(char * request, int request_len, char * 
     if (g_verbose) printf("connected to: %s\n", address);
 
     // HTTP/1.0 with Connection: close -> the server ends the response by closing the connection
-    http_request_len = snprintf(http_request, MAX_HTTP_STRLEN,
-        "POST %s HTTP/1.0\r\n"
-        "Host: %s:%s\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-        "%s",
-        url.path, url.host, url.port, request_len, request);
+    if (has_token)
+    {
+        http_request_len = snprintf(http_request, MAX_HTTP_STRLEN,
+            "POST %s HTTP/1.0\r\n"
+            "Host: %s:%s\r\n"
+            "Authorization: Bearer %s\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %d\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "%s",
+            url.path, url.host, url.port, api_token, request_len, request);
+    }
+    else
+    {
+        http_request_len = snprintf(http_request, MAX_HTTP_STRLEN,
+            "POST %s HTTP/1.0\r\n"
+            "Host: %s:%s\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %d\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "%s",
+            url.path, url.host, url.port, request_len, request);
+    }
 
-    if (http_request_len >= MAX_HTTP_STRLEN || send_all(sock, http_request, http_request_len) != 0)
+    if (http_request_len < 0 || http_request_len >= MAX_HTTP_STRLEN || send_all(sock, http_request, http_request_len) != 0)
     {
         if (g_verbose) printf("sending request failed\n");
         close(sock);
@@ -237,7 +374,7 @@ int send_http_request_and_wait_response(char * request, int request_len, char * 
 }
 
 
-void * connect_and_send_request(t_request * tr)
+int connect_and_send_request(t_request * tr)
 {
     char json_request[MAX_REQEST_STRLEN];
     char json_response[MAX_REQEST_STRLEN];
@@ -266,7 +403,10 @@ void * connect_and_send_request(t_request * tr)
 
     if (g_verbose) printf("Sending Request (%zu Bytes):\n%s\n",json_len,json_request);
 
-    send_http_request_and_wait_response(json_request,json_len,json_response,MAX_REQEST_STRLEN,tr->address);
+    if (send_http_request_and_wait_response(json_request,json_len,json_response,MAX_REQEST_STRLEN,tr->address) == -2)
+    {
+        return -1;
+    }
 
     return 0;
 }
@@ -298,6 +438,7 @@ void usage(void)
     fprintf(stderr,"    -m, --method method\n");
     fprintf(stderr,"    -a, --address   default=%s\n", DEFAULT_ADDRESS);
     fprintf(stderr,"    -v verbose\n");
+    fprintf(stderr,"\n    Set JUKEBOX_API_TOKEN to authenticate (defaults to shared/settings/api_token on loopback).\n");
 
     fprintf(stderr,"last change %s\n\n",__DATE__);
     exit (1);
@@ -389,7 +530,10 @@ int main(int argc,char *argv[])
     bzero(&tr, sizeof(t_request));
 
     HandleOptions(argc,argv,&tr);
-    connect_and_send_request(&tr);
+    if (connect_and_send_request(&tr) != 0)
+    {
+        return 1;
+    }
 
     return 0;
 }

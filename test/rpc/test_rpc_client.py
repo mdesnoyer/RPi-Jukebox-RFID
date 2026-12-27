@@ -18,6 +18,7 @@ from jukebox.rpc.client import DEFAULT_ADDRESS, RpcClient
 @pytest.fixture
 def rpc_url(monkeypatch):
     """Serve the real HTTP RPC endpoint with the real request processor in a background thread"""
+    monkeypatch.delenv('JUKEBOX_API_TOKEN', raising=False)
     monkeypatch.setattr(
         processor.plugs,
         'call',

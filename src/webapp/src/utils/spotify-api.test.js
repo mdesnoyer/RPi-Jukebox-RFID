@@ -47,7 +47,10 @@ test('loads status, starts PKCE authorization, and disconnects', async () => {
 
   expect(fetch.mock.calls).toEqual([
     ['/api/v1/spotify', {}],
-    ['/api/v1/spotify/oauth/start', { method: 'POST' }],
+    ['/api/v1/spotify/oauth/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    }],
     ['/api/v1/spotify', { method: 'DELETE' }],
   ]);
 });

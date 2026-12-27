@@ -22,6 +22,18 @@ Don't forget to upload files.
 '${AUTOHOTSPOT_SSID}' with the password: ${AUTOHOTSPOT_PASSWORD}
 "
   fi
+  # Console only, the API token stays out of the installation log
+  if [[ -n "${GENERATED_API_TOKEN:-}" ]]; then
+    print_c "The API access token has been saved to ${SETTINGS_PATH}/api_token:
+${GENERATED_API_TOKEN}
+"
+  fi
+  if [[ "${ENABLE_KIOSK_MODE:-false}" == true ]]; then
+    print_lc "Note: API authentication is enabled by default. For unattended kiosk mode,
+sign in once with ${SETTINGS_PATH}/api_token, or set api.auth_enabled: false
+in ${SETTINGS_PATH}/jukebox.yaml on a trusted LAN.
+"
+  fi
 
   if [[ -n "${ANSWER_FILE}" ]]; then
     print_lc "Reboot to start the Phoniebox: sudo reboot"

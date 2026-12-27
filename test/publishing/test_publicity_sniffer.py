@@ -37,15 +37,17 @@ def test_format_message():
     assert sniffer.format_message({'type': 'revoke', 'topic': 'volume.level'}) == f"{'volume.level':40}: "
 
 
-def test_sniffer_prints_events_of_the_running_jukebox(capsys):
+def test_sniffer_prints_events_of_the_running_jukebox(capsys, tmp_path, monkeypatch):
     while not publishing_server._inbox.empty():
         publishing_server._inbox.get_nowait()
     publish_server = publishing_server.PublishServer()
     publish_server.start()
     publisher = publishing_server.Publisher()
     port = free_port()
-    api_server = ApiServer(bind_address='127.0.0.1', port=port)
+    token_file = tmp_path / 'api_token'
+    api_server = ApiServer(bind_address='127.0.0.1', port=port, token_file=token_file)
     api_server.start_and_wait()
+    monkeypatch.setenv('JUKEBOX_API_TOKEN', token_file.read_text(encoding='utf-8').strip())
 
     thread = threading.Thread(
         target=lambda: asyncio.run(asyncio.wait_for(sniffer.sniff(sniffer.event_url(port), ['core']), 5)),
