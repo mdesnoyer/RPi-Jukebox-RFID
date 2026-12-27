@@ -2,8 +2,11 @@
 """Tornado HTTP RPC and WebSocket event server."""
 
 import asyncio
+import ipaddress
 import json
 import logging
+import re
+import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -28,6 +31,97 @@ cfg = jukebox.cfghandler.get_handler('jukebox')
 MAX_MESSAGE_SIZE = 1024 * 1024
 PING_INTERVAL_SECONDS = 30
 PING_TIMEOUT_SECONDS = 30
+_HOST_CHARS_RE = re.compile(r'^[a-z0-9.-]+$')
+
+
+def _is_valid_port(port):
+    return bool(port) and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+
+
+def _extract_bracketed_ipv6(host_header):
+    host, sep, rest = host_header[1:].partition(']')
+    if not sep or (rest and (not rest.startswith(':') or not _is_valid_port(rest[1:]))):
+        return None
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        return None
+    return host.lower()
+
+
+def extract_host(host_header):
+    """Return the normalized lowercase host without port, or None if invalid."""
+    if not isinstance(host_header, str) or not host_header or any(ch.isspace() for ch in host_header):
+        return None
+    if host_header.startswith('['):
+        return _extract_bracketed_ipv6(host_header)
+    if '[' in host_header or ']' in host_header or host_header.count(':') > 1:
+        return None
+    host, sep, port = host_header.partition(':')
+    if sep and not _is_valid_port(port):
+        return None
+    host = host.lower()
+    if host.endswith('.') and not host.replace('.', '').isdigit():
+        host = host[:-1]
+    if not host or host.startswith('.') or host.endswith('.') or '..' in host:
+        return None
+    if not _HOST_CHARS_RE.match(host):
+        return None
+    return host
+
+
+def default_allowed_hosts(extra_hosts=None):
+    """Return normalized allowed hostnames including the local hostname and .local."""
+    hosts = set()
+    hostname = extract_host(socket.gethostname().strip())
+    if hostname:
+        hosts.add(hostname)
+        if not hostname.endswith('.local'):
+            hosts.add(f'{hostname}.local')
+    if extra_hosts and not isinstance(extra_hosts, str):
+        for entry in extra_hosts:
+            normalized = extract_host(entry)
+            if normalized:
+                hosts.add(normalized)
+    return frozenset(hosts)
+
+
+def is_allowed_host(host_header, allowed_hosts=None):
+    """Return True when Host is localhost, a literal IP address, or allowlisted."""
+    host = extract_host(host_header)
+    if host is None:
+        return False
+    if host == 'localhost':
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if allowed_hosts is None:
+        candidates = default_allowed_hosts()
+    else:
+        candidates = {
+            normalized for entry in allowed_hosts
+            if (normalized := extract_host(entry)) is not None
+        }
+    return host in candidates
+
+
+class _HostValidationMixin:
+    def prepare(self):
+        super().prepare()
+        if self._finished:
+            return
+        if not is_allowed_host(
+            self.request.headers.get('Host'),
+            self.settings.get('allowed_hosts'),
+        ):
+            self.set_status(421, 'Misdirected Request')
+            self.finish({'error': {
+                'code': 'invalid_host',
+                'message': 'Host header is not allowed.',
+            }})
 
 
 class EventBroker:
@@ -100,12 +194,12 @@ class EventBroker:
             future.add_done_callback(lambda completed: completed.exception())
 
 
-class HealthHandler(tornado.web.RequestHandler):
+class HealthHandler(_HostValidationMixin, tornado.web.RequestHandler):
     def get(self):
         self.write({'status': 'ok'})
 
 
-class JsonErrorHandler(tornado.web.RequestHandler):
+class JsonErrorHandler(_HostValidationMixin, tornado.web.RequestHandler):
     """Return predictable JSON errors for API handlers."""
 
     def write_error(self, status_code, **kwargs):
@@ -126,10 +220,13 @@ class JsonErrorHandler(tornado.web.RequestHandler):
 
 
 @tornado.web.stream_request_body
-class RpcHandler(tornado.web.RequestHandler):
+class RpcHandler(_HostValidationMixin, tornado.web.RequestHandler):
     def prepare(self):
         self._body = bytearray()
         self._body_too_large = False
+        super().prepare()
+        if self._finished:
+            return
         content_length = self.request.headers.get('Content-Length')
         if content_length is not None:
             try:
@@ -138,7 +235,7 @@ class RpcHandler(tornado.web.RequestHandler):
                 pass
 
     def data_received(self, chunk):
-        if self._body_too_large:
+        if self._finished or self._body_too_large:
             return
         if len(self._body) + len(chunk) > MAX_MESSAGE_SIZE:
             self._body.clear()
@@ -147,6 +244,8 @@ class RpcHandler(tornado.web.RequestHandler):
         self._body.extend(chunk)
 
     async def post(self):
+        if self._finished:
+            return
         if self._body_too_large:
             self.set_status(413)
             self.finish({'error': 'Request body exceeds 1 MiB.'})
@@ -187,6 +286,9 @@ class StreamingJsonHandler(JsonErrorHandler):
     def prepare(self):
         self._body = bytearray()
         self._body_too_large = False
+        super().prepare()
+        if self._finished:
+            return
         content_length = self.request.headers.get('Content-Length')
         if content_length is None:
             return
@@ -196,7 +298,7 @@ class StreamingJsonHandler(JsonErrorHandler):
             pass
 
     def data_received(self, chunk):
-        if self._body_too_large:
+        if self._finished or self._body_too_large:
             return
         if len(self._body) + len(chunk) > MAX_MESSAGE_SIZE:
             self._body.clear()
@@ -235,7 +337,8 @@ class LibraryUploadHandler(JsonErrorHandler):
         self.upload = None
 
     def prepare(self):
-        if self.request.method != 'PUT':
+        super().prepare()
+        if self._finished or self.request.method != 'PUT':
             return
         content_length = self.request.headers.get('Content-Length')
         if content_length is not None:
@@ -306,7 +409,7 @@ class LibraryFolderHandler(StreamingJsonHandler):
         self.executor = executor
 
     async def post(self):
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             body = self.json_body()
@@ -332,6 +435,8 @@ class LibraryEntriesHandler(StreamingJsonHandler):
         self.executor = executor
 
     async def get(self):
+        if self._finished:
+            return
         try:
             folder = self.get_query_argument('folder')
             entries = await tornado.ioloop.IOLoop.current().run_in_executor(
@@ -352,7 +457,7 @@ class LibraryEntriesHandler(StreamingJsonHandler):
         self.write({'entries': entries})
 
     async def delete(self):
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             paths = self.json_body().get('paths')
@@ -440,7 +545,7 @@ class SpotifyAuthorizationCompletionHandler(StreamingJsonHandler):
     async def post(self):
         from components.player.spotify import SpotifyError
 
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         if self.spotify_service is None:
             self.finish_service_error(SpotifyError(
@@ -483,6 +588,8 @@ class SpotifyLibraryHandler(StreamingJsonHandler):
         return self.spotify_service.library
 
     def get(self):
+        if self._finished:
+            return
         from components.player.spotify import SpotifyError
 
         try:
@@ -493,7 +600,7 @@ class SpotifyLibraryHandler(StreamingJsonHandler):
     async def put(self):
         from components.player.spotify import SpotifyError
 
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             mode = self.json_body().get('mode')
@@ -516,7 +623,7 @@ class SpotifyLibraryItemsHandler(SpotifyLibraryHandler):
     async def post(self):
         from components.player.spotify import SpotifyError
 
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             link = self.json_body().get('link')
@@ -537,7 +644,7 @@ class SpotifyLibraryItemsHandler(SpotifyLibraryHandler):
     async def delete(self):
         from components.player.spotify import SpotifyError
 
-        if self.reject_oversized_body():
+        if self._finished or self.reject_oversized_body():
             return
         try:
             body = self.json_body()
@@ -566,7 +673,7 @@ class SpotifyLibraryItemsHandler(SpotifyLibraryHandler):
         self.write(state)
 
 
-class SpotifyCallbackHandler(tornado.web.RequestHandler):
+class SpotifyCallbackHandler(_HostValidationMixin, tornado.web.RequestHandler):
     def initialize(self, spotify_service, executor):
         self.spotify_service = spotify_service
 
@@ -629,7 +736,7 @@ class SpotifyCallbackHandler(tornado.web.RequestHandler):
         )
 
 
-class EventsHandler(tornado.websocket.WebSocketHandler):
+class EventsHandler(_HostValidationMixin, tornado.websocket.WebSocketHandler):
     def initialize(self, broker):
         self.broker = broker
         self.subscriptions = set()
@@ -674,6 +781,7 @@ def make_application(
     library=None,
     library_executor=None,
     spotify_service=None,
+    allowed_hosts=None,
 ):
     if library is None:
         library = create_music_library()
@@ -736,6 +844,7 @@ def make_application(
         ],
         rpc_executor=executor,
         rpc_processor=rpc_processor,
+        allowed_hosts=default_allowed_hosts(allowed_hosts),
         websocket_max_message_size=MAX_MESSAGE_SIZE,
         websocket_ping_interval=PING_INTERVAL_SECONDS,
         websocket_ping_timeout=PING_TIMEOUT_SECONDS,
@@ -745,10 +854,15 @@ def make_application(
 class ApiServer(threading.Thread):
     """Run the browser API on an isolated Tornado I/O loop."""
 
-    def __init__(self, bind_address=None, port=None):
+    def __init__(self, bind_address=None, port=None, allowed_hosts=None):
         super().__init__(name='ApiServer', daemon=True)
         self.bind_address = bind_address or cfg.getn('api', 'bind_address', default='127.0.0.1')
         self.port = port if port is not None else cfg.getn('api', 'port', default=5556)
+        self.allowed_hosts = (
+            cfg.getn('api', 'allowed_hosts', default=[])
+            if allowed_hosts is None
+            else allowed_hosts
+        )
         self.broker = EventBroker()
         self._ready = threading.Event()
         self._startup_error = None
@@ -776,6 +890,7 @@ class ApiServer(threading.Thread):
                 self.broker,
                 self._executor,
                 library_executor=self._library_executor,
+                allowed_hosts=self.allowed_hosts,
             )
             self._http_server = tornado.httpserver.HTTPServer(
                 application,

@@ -6,12 +6,19 @@ map $http_upgrade $connection_upgrade {
 server {
 	listen 80 default_server;
 	listen [::]:80 default_server;
+	server_name _;
+	return 421;
+}
+
+server {
+	listen 80;
+	listen [::]:80;
 
 	root %%INSTALLATION_PATH%%/src/webapp/build;
 
 	index index.html index.htm;
 
-	server_name _;
+	server_name localhost 127.0.0.1 [::1] %%ALLOWED_SERVER_NAMES%% "~^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$" ~^\[[0-9a-fA-F:]+\]$;
 
 	location / {
 		location = /index.html {

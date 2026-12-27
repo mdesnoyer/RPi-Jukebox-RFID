@@ -98,9 +98,21 @@ _jukebox_webapp_download() {
 _jukebox_webapp_register_as_system_service_with_nginx() {
   print_lc "  Configure nginx"
 
+  local local_hostname
+  local allowed_server_names=""
+  local_hostname=$(hostname | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9.-' | sed 's/^\.*//;s/\.*$//')
+  if [[ -n "${local_hostname}" ]]; then
+    if [[ "${local_hostname}" == *.local ]]; then
+      allowed_server_names="${local_hostname}"
+    else
+      allowed_server_names="${local_hostname} ${local_hostname}.local"
+    fi
+  fi
+
   sudo mv -f "${WEBAPP_NGINX_SITE_DEFAULT_CONF}" "${WEBAPP_NGINX_SITE_DEFAULT_CONF}.orig"
   sudo cp -f "${INSTALLATION_PATH}/resources/default-settings/nginx.default" "${WEBAPP_NGINX_SITE_DEFAULT_CONF}"
   sudo sed -i "s|%%INSTALLATION_PATH%%|${INSTALLATION_PATH}|g" "${WEBAPP_NGINX_SITE_DEFAULT_CONF}"
+  sudo sed -i "s|%%ALLOWED_SERVER_NAMES%%|${allowed_server_names}|g" "${WEBAPP_NGINX_SITE_DEFAULT_CONF}"
 
   # make sure nginx can access the home directory of the user
   sudo chmod o+x "${HOME_PATH}"
@@ -117,6 +129,7 @@ _jukebox_webapp_check() {
     verify_file_contains_string "location = /api/v1/library/files" "${WEBAPP_NGINX_SITE_DEFAULT_CONF}"
     verify_file_contains_string "client_max_body_size 1g" "${WEBAPP_NGINX_SITE_DEFAULT_CONF}"
     verify_file_contains_string "proxy_request_buffering off" "${WEBAPP_NGINX_SITE_DEFAULT_CONF}"
+    verify_file_contains_string "return 421;" "${WEBAPP_NGINX_SITE_DEFAULT_CONF}"
 
     verify_service_enablement nginx.service enabled
 }
